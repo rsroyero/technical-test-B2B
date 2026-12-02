@@ -1,0 +1,30 @@
+# Enunciado de la prueba (material del evaluador, no se versiona)
+*.pdf
+
+# Secrets / entorno local
+.env
+.env.*
+!.env.example
+
+# IDEs / SO
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Java
+target/
+*.class
+.mvn/wrapper/maven-wrapper.jar
+
+# Go
+products-api/bin/
+*.exe
+coverage.out
+
+# Node / NestJS
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
