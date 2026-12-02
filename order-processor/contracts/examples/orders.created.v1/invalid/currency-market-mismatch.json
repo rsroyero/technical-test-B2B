@@ -1,0 +1,9 @@
+{
+  "eventId": "01J8ZR0000000000000000CURR",
+  "eventVersion": 1,
+  "orderId": "ORD-CO-000202",
+  "market": "CO",
+  "currency": "MXN",
+  "clientId": "CLI-30001",
+  "items": [ { "productId": "PRD-101", "quantity": 5, "unitPrice": 1200 } ]
+}

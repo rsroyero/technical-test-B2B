@@ -1,0 +1,242 @@
+openapi: 3.1.0
+info:
+  title: Products API
+  version: 1.0.0
+  description: |
+    Product catalog per market. Owner: products-api team. Consumer: order-processor.
+
+    Exposes only what consumers need to decide on an order (existence, status, name/SKU and
+    tax category). Costs, suppliers, margins and stock are internal to the provider and are
+    never exposed. Prices are not part of this contract: the order event carries `unitPrice`.
+
+    Compatibility: additive changes (new optional fields) keep this version; consumers ignore
+    unknown fields. A new enum value with business meaning is a breaking change. Breaking
+    changes are published under a `/v2` path prefix.
+  contact:
+    name: products-api team
+servers:
+  - url: http://localhost:8081
+    description: Local (docker-compose)
+security: []  # Internal service-to-service API without authentication; access is restricted at network level (known limitation, see docs/contracts.md).
+tags:
+  - name: products
+    description: Product catalog per market.
+  - name: operations
+    description: Operational endpoints (health).
+paths:
+  /products/{productId}:
+    get:
+      tags: [products]
+      operationId: getProduct
+      summary: Get a product available in a market
+      description: |
+        Returns the product as offered in the given market. A product that exists but is not
+        offered in that market responds `404 PRODUCT_NOT_FOUND`, exactly like an unknown product.
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/BusinessId'
+          example: PRD-001
+        - name: market
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/Market'
+          example: MX
+      responses:
+        '200':
+          description: Product found in the market.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+              example:
+                productId: PRD-001
+                name: Bebida 600 ml
+                sku: BEB-600-PET
+                status: ACTIVE
+                taxCategory: STANDARD
+        '400':
+          $ref: '#/components/responses/InvalidParameter'
+        '404':
+          description: Product does not exist or is not offered in the market. Definitive, do not retry.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                type: about:blank
+                title: Not Found
+                status: 404
+                code: PRODUCT_NOT_FOUND
+                detail: Product PRD-999 is not available in market MX
+                instance: /products/PRD-999?market=MX
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /health:
+    get:
+      tags: [operations]
+      operationId: health
+      summary: Health check
+      description: Returns 200 while the service accepts traffic and 503 once graceful shutdown has started.
+      responses:
+        '200':
+          description: Service is up.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: UP
+        '503':
+          description: Service is shutting down.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: DOWN
+components:
+  schemas:
+    BusinessId:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+    Market:
+      type: string
+      enum: [MX, CO, PE]
+    Product:
+      type: object
+      required: [productId, name, sku, status, taxCategory]
+      properties:
+        productId:
+          $ref: '#/components/schemas/BusinessId'
+        name:
+          type: string
+        sku:
+          type: string
+        status:
+          type: string
+          enum: [ACTIVE, DISCONTINUED]
+        taxCategory:
+          type: string
+          enum: [STANDARD, REDUCED, EXEMPT]
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [UP, DOWN]
+    Problem:
+      description: |
+        Error body following the platform convention: RFC 9457 (Problem Details for HTTP APIs),
+        media type `application/problem+json`. Clients decide using the HTTP status and `code`
+        only; `title` and `detail` are for humans and must never be parsed. Never contains stack
+        traces, internal hostnames or sensitive data.
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type:
+          description: RFC 9457 problem type. The platform uses `about:blank`; machine-readable semantics live in `code`.
+          type: string
+          format: uri-reference
+          default: about:blank
+        title:
+          description: Short summary. With type `about:blank` it is the HTTP reason phrase (e.g. `Not Found`).
+          type: string
+        status:
+          description: HTTP status code, repeated in the body for convenience.
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          description: Human-readable explanation specific to this occurrence.
+          type: string
+        instance:
+          description: URI reference of the request that failed (path and query).
+          type: string
+          format: uri-reference
+        code:
+          description: Extension member. Stable, machine-readable error code (INVALID_PARAMETER, PRODUCT_NOT_FOUND, RATE_LIMITED, INTERNAL_ERROR, SERVICE_UNAVAILABLE).
+          type: string
+          pattern: '^[A-Z][A-Z0-9_]*$'
+        errors:
+          description: Extension member. Present on INVALID_PARAMETER, one entry per invalid input.
+          type: array
+          items:
+            type: object
+            required: [parameter, message]
+            properties:
+              parameter:
+                description: Name of the invalid path or query parameter.
+                type: string
+              message:
+                type: string
+  headers:
+    RetryAfter:
+      description: Seconds the client should wait before retrying.
+      schema:
+        type: integer
+        minimum: 0
+  responses:
+    InvalidParameter:
+      description: Invalid or missing parameter. Definitive, do not retry.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Bad Request
+            status: 400
+            code: INVALID_PARAMETER
+            detail: One or more parameters are invalid
+            instance: /products/PRD-001?market=AR
+            errors:
+              - parameter: market
+                message: must be one of MX, CO, PE
+    RateLimited:
+      description: Temporary request limit reached. Transient, retry after `Retry-After`.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Too Many Requests
+            status: 429
+            code: RATE_LIMITED
+    InternalError:
+      description: Unexpected error. Transient, retry with backoff.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Internal Server Error
+            status: 500
+            code: INTERNAL_ERROR
+    ServiceUnavailable:
+      description: Service temporarily unavailable (e.g. shutting down). Transient, retry with backoff.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Service Unavailable
+            status: 503
+            code: SERVICE_UNAVAILABLE

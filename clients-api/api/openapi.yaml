@@ -1,0 +1,235 @@
+openapi: 3.1.0
+info:
+  title: Clients API
+  version: 1.0.0
+  description: |
+    Commercial data of B2B clients. Owner: clients-api team. Consumer: order-processor.
+
+    Exposes only what consumers need to decide on an order (status, segment, tax regime and
+    market). Tax identifiers, contacts and credit limits are internal to the provider and are
+    never exposed.
+
+    Compatibility: additive changes (new optional fields) keep this version; consumers ignore
+    unknown fields. A new enum value with business meaning is a breaking change. Breaking
+    changes are published under a `/v2` path prefix.
+  contact:
+    name: clients-api team
+servers:
+  - url: http://localhost:8082
+    description: Local (docker-compose)
+security: []  # Internal service-to-service API without authentication; access is restricted at network level (known limitation, see docs/contracts.md).
+tags:
+  - name: clients
+    description: Commercial data of B2B clients.
+  - name: operations
+    description: Operational endpoints (health).
+paths:
+  /clients/{clientId}:
+    get:
+      tags: [clients]
+      operationId: getClient
+      summary: Get a client
+      parameters:
+        - name: clientId
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/BusinessId'
+          example: CLI-99821
+      responses:
+        '200':
+          description: Client found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Client'
+              example:
+                clientId: CLI-99821
+                name: Distribuidora Central
+                status: ACTIVE
+                segment: WHOLESALE
+                taxRegime: GENERAL
+                market: MX
+        '400':
+          $ref: '#/components/responses/InvalidParameter'
+        '404':
+          description: Client does not exist. Definitive, do not retry.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                type: about:blank
+                title: Not Found
+                status: 404
+                code: CLIENT_NOT_FOUND
+                detail: Client CLI-00000 does not exist
+                instance: /clients/CLI-00000
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /health:
+    get:
+      tags: [operations]
+      operationId: health
+      summary: Health check
+      description: Returns 200 while the service accepts traffic and 503 once graceful shutdown has started.
+      responses:
+        '200':
+          description: Service is up.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: UP
+        '503':
+          description: Service is shutting down.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: DOWN
+components:
+  schemas:
+    BusinessId:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+    Client:
+      type: object
+      required: [clientId, name, status, segment, taxRegime, market]
+      properties:
+        clientId:
+          $ref: '#/components/schemas/BusinessId'
+        name:
+          type: string
+        status:
+          type: string
+          enum: [ACTIVE, BLOCKED]
+        segment:
+          type: string
+          enum: [WHOLESALE, RETAIL]
+        taxRegime:
+          type: string
+          enum: [GENERAL, SIMPLIFIED, EXEMPT]
+        market:
+          type: string
+          enum: [MX, CO, PE]
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [UP, DOWN]
+    Problem:
+      description: |
+        Error body following the platform convention: RFC 9457 (Problem Details for HTTP APIs),
+        media type `application/problem+json`. Clients decide using the HTTP status and `code`
+        only; `title` and `detail` are for humans and must never be parsed. Never contains stack
+        traces, internal hostnames or sensitive data.
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type:
+          description: RFC 9457 problem type. The platform uses `about:blank`; machine-readable semantics live in `code`.
+          type: string
+          format: uri-reference
+          default: about:blank
+        title:
+          description: Short summary. With type `about:blank` it is the HTTP reason phrase (e.g. `Not Found`).
+          type: string
+        status:
+          description: HTTP status code, repeated in the body for convenience.
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          description: Human-readable explanation specific to this occurrence.
+          type: string
+        instance:
+          description: URI reference of the request that failed (path and query).
+          type: string
+          format: uri-reference
+        code:
+          description: Extension member. Stable, machine-readable error code (INVALID_PARAMETER, CLIENT_NOT_FOUND, RATE_LIMITED, INTERNAL_ERROR, SERVICE_UNAVAILABLE).
+          type: string
+          pattern: '^[A-Z][A-Z0-9_]*$'
+        errors:
+          description: Extension member. Present on INVALID_PARAMETER, one entry per invalid input.
+          type: array
+          items:
+            type: object
+            required: [parameter, message]
+            properties:
+              parameter:
+                description: Name of the invalid path or query parameter.
+                type: string
+              message:
+                type: string
+  headers:
+    RetryAfter:
+      description: Seconds the client should wait before retrying.
+      schema:
+        type: integer
+        minimum: 0
+  responses:
+    InvalidParameter:
+      description: Invalid parameter. Definitive, do not retry.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Bad Request
+            status: 400
+            code: INVALID_PARAMETER
+            detail: One or more parameters are invalid
+            instance: /clients/CLI%20X
+            errors:
+              - parameter: clientId
+                message: must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$
+    RateLimited:
+      description: Temporary request limit reached. Transient, retry after `Retry-After`.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Too Many Requests
+            status: 429
+            code: RATE_LIMITED
+    InternalError:
+      description: Unexpected error. Transient, retry with backoff.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Internal Server Error
+            status: 500
+            code: INTERNAL_ERROR
+    ServiceUnavailable:
+      description: Service temporarily unavailable (e.g. shutting down). Transient, retry with backoff.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Service Unavailable
+            status: 503
+            code: SERVICE_UNAVAILABLE

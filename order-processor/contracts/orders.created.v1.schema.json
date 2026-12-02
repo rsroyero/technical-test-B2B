@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.b2b-orders.local/events/orders.created.v1.schema.json",
+  "title": "OrderCreated v1",
+  "description": "Event published on topic `orders.created.v1` when a distributor submits (or revises) an order. Message key: orderId. Owner: order-capture team (producer). Consumer: order-processor. Consumers are tolerant readers: unknown properties are ignored.",
+  "type": "object",
+  "required": ["eventId", "eventVersion", "orderId", "market", "currency", "clientId", "items"],
+  "properties": {
+    "eventId": {
+      "description": "Unique identifier of this event (ULID recommended). Redelivery of the same event keeps the same eventId.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "eventVersion": {
+      "description": "Revision of the order identified by orderId. Monotonically increasing per orderId, starting at 1. It is NOT the schema version (that one lives in the topic name).",
+      "type": "integer",
+      "minimum": 1
+    },
+    "occurredAt": {
+      "description": "When the order (revision) was created at the source, ISO-8601 UTC.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "orderId": { "$ref": "#/$defs/BusinessId" },
+    "market": { "$ref": "#/$defs/Market" },
+    "currency": { "$ref": "#/$defs/Currency" },
+    "clientId": { "$ref": "#/$defs/BusinessId" },
+    "channel": {
+      "description": "Informative origin channel of the order. Not used by business rules.",
+      "type": "string",
+      "maxLength": 32
+    },
+    "items": {
+      "description": "Order lines. productId must not repeat within the same order (semantic rule, not expressible in JSON Schema: validated by order-processor).",
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/OrderItem" }
+    }
+  },
+  "allOf": [
+    { "if": { "properties": { "market": { "const": "MX" } }, "required": ["market"] },
+      "then": { "properties": { "currency": { "const": "MXN" } } } },
+    { "if": { "properties": { "market": { "const": "CO" } }, "required": ["market"] },
+      "then": { "properties": { "currency": { "const": "COP" } } } },
+    { "if": { "properties": { "market": { "const": "PE" } }, "required": ["market"] },
+      "then": { "properties": { "currency": { "const": "PEN" } } } }
+  ],
+  "$defs": {
+    "BusinessId": {
+      "description": "Business identifier. URL-safe because it is used in HTTP paths.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "Market": {
+      "type": "string",
+      "enum": ["MX", "CO", "PE"]
+    },
+    "Currency": {
+      "description": "ISO-4217 currency. Must match the market: MX→MXN, CO→COP, PE→PEN.",
+      "type": "string",
+      "enum": ["MXN", "COP", "PEN"]
+    },
+    "OrderItem": {
+      "type": "object",
+      "required": ["productId", "quantity", "unitPrice"],
+      "properties": {
+        "productId": { "$ref": "#/$defs/BusinessId" },
+        "quantity": {
+          "description": "Units ordered. Integer greater than zero.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "unitPrice": {
+          "description": "Unit price in the order currency. Source of truth for pricing. Consumers must parse it as an exact decimal (never binary floating point).",
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

@@ -1,125 +1,173 @@
 # Propuesta de arquitectura — Plataforma confiable de pedidos B2B
 
-> Documento escrito **antes** de iniciar la implementación. Las diferencias que surjan durante la
-> implementación se registran en [`implementation-notes.md`](implementation-notes.md), no aquí.
-> Decisiones con mayor impacto: [ADR-001](adr/ADR-001-modelo-concurrencia.md) y
-> [ADR-002](adr/ADR-002-consistencia-persistencia-publicacion.md).
+**Para qué sirve este documento:** describe cómo se construirá la solución y por qué, **antes** de
+escribir código, como pide el enunciado (página 12). Los cambios que surjan durante la implementación
+no se reflejan aquí: se registran en [implementation-notes.md](implementation-notes.md).
+
+**Cómo leerlo:**
+- Cada sección empieza con un resumen y luego entra en el detalle técnico.
+- Lo que el enunciado no dice y asumimos está en la sección 2 y se cita como *S1*, *S2*, etc.
+- Las dos decisiones de mayor impacto tienen su propio registro:
+  - [ADR-001](adr/ADR-001-modelo-concurrencia.md): modelo de concurrencia.
+  - [ADR-002](adr/ADR-002-consistencia-persistencia-publicacion.md): consistencia entre base de datos y Kafka.
+
+## Términos usados
+
+| Término | Significado |
+|---|---|
+| Evento | Mensaje que avisa que algo ocurrió; por ejemplo, "se creó un pedido" |
+| Tópico | Canal de Kafka donde se publican los eventos de un mismo tipo |
+| Partición | Subdivisión de un tópico. Los eventos de un mismo pedido caen en la misma partición y se leen en orden |
+| Offset | Posición de lectura dentro de una partición. *Confirmar el offset* es marcar un mensaje como procesado |
+| Entrega *at-least-once* | Kafka garantiza que todo mensaje llega, pero puede llegar más de una vez |
+| Idempotencia | Procesar el mismo mensaje varias veces tiene el mismo efecto que procesarlo una vez |
+| Revisión del pedido | Número (`eventVersion`) que aumenta cada vez que se corrige un pedido (supuesto S1) |
+| DLT (*Dead Letter Topic*) | Tópico donde se dejan los mensajes que no se pudieron procesar, para revisarlos |
+| Outbox | Técnica para no perder eventos: el evento se guarda junto con el resultado y se publica después |
 
 ---
 
 ## 1. Entendimiento del problema
 
-Distribuidores de MX, CO y PE envían pedidos que llegan como eventos a Kafka (`orders.created.v1`).
-`order-processor` debe convertir cada evento en **exactamente un resultado de negocio** por pedido y
-revisión (`APPROVED`, `REJECTED` o `TECHNICAL_FAILURE`), persistirlo en MongoDB y comunicarlo en
-`orders.processed.v1`, enriqueciendo el pedido con datos de dos servicios internos:
-`clients-api` (NestJS) y `products-api` (Go).
+**En resumen:** distribuidores de México, Colombia y Perú envían pedidos. order-processor debe
+convertir cada pedido en **un único resultado**, que puede ser:
+- **aprobado**, con sus importes;
+- **rechazado**, con sus motivos;
+- **fallo técnico**, cuando un problema técnico impide decidir.
 
-El reto no es el cálculo, es la **confiabilidad** en un entorno con entrega *at-least-once*:
+Para eso consulta los datos del cliente y de los productos en dos servicios internos, guarda el
+resultado y lo publica.
 
-| Fuerza                                   | Consecuencia de diseño                                              |
-|------------------------------------------|---------------------------------------------------------------------|
-| Kafka puede redeliver mensajes           | Idempotencia basada en restricciones de la BD, no en `exists+save`  |
-| Mismo pedido puede llegar en revisiones  | Control de versión: un evento obsoleto nunca pisa uno más nuevo     |
-| Dos dependencias HTTP pueden fallar      | Clasificación explícita transitorio / definitivo / negocio          |
-| MongoDB y Kafka no comparten transacción | Outbox: el evento de salida se persiste junto al resultado          |
-| Reglas monetarias con redondeo           | `BigDecimal`, HALF_UP por importe, totales = suma de redondeados    |
-| Tres stacks distintos                    | Contratos explícitos y versionados, estándar de error común         |
+Lo difícil no es el cálculo, sino que el resultado sea **confiable** aunque fallen partes del sistema:
 
-**Verificación del ejemplo del enunciado.** Con cliente `WHOLESALE`/`GENERAL` en MX y ambos productos
-`STANDARD`, la entrada de ejemplo produce exactamente la salida de ejemplo
-(1836.00 / 25.56 / 1810.44 / 289.67 / 2100.11): la línea 1 (24 u.) recibe 3 % de descuento y la línea
-2 (12 u.) no; el impuesto se redondea por línea (132.23 + 157.44 = 289.67). Este caso se usará como
+| Lo que puede pasar | Lo que exige al diseño |
+|---|---|
+| Kafka entrega el mismo pedido más de una vez | Procesarlo dos veces no debe duplicar el resultado. La protección la da la base de datos, no una verificación previa del tipo "¿ya existe?" |
+| Un pedido llega en varias revisiones, incluso en desorden | Una revisión vieja nunca reemplaza a una más nueva |
+| Los servicios de clientes o productos fallan o tardan | Distinguir un fallo temporal (se reintenta) de uno definitivo (no se reintenta) y de un rechazo de negocio |
+| La base de datos (MongoDB) y Kafka no se pueden actualizar en una sola operación | El evento de salida se guarda junto con el resultado (outbox) para no perderlo |
+| Importes con impuestos, descuentos y redondeos | Decimales exactos (`BigDecimal`), redondeo HALF_UP en cada importe y totales como suma de importes ya redondeados |
+| Tres tecnologías distintas (Java, Go, NestJS) | Contratos explícitos y versionados, y un formato de error común |
+
+### Verificación del ejemplo del enunciado
+
+El enunciado aclara que su ejemplo de salida *"no constituye un resultado esperado"*. Aun así, si el
+cliente es mayorista (`WHOLESALE`) con régimen `GENERAL` en México y ambos productos son `STANDARD`, el
+pedido de entrada produce **exactamente** la salida de ejemplo:
+
+| Línea | Bruto | Descuento | Neto | Impuesto (16 %) | Total |
+|---|---|---|---|---|---|
+| PRD-001: 24 × 35.50 | 852.00 | 25.56 (3 %, porque son 20 unidades o más) | 826.44 | 132.23 | 958.67 |
+| PRD-008: 12 × 82.00 | 984.00 | 0.00 | 984.00 | 157.44 | 1141.44 |
+| **Pedido** | **1836.00** | **25.56** | **1810.44** | **289.67** | **2100.11** |
+
+Esto confirma que el impuesto se redondea **por línea** y luego se suma. Usaremos este caso como
 prueba de aceptación del cálculo.
 
 ---
 
 ## 2. Supuestos
 
-Cada supuesto es una decisión revisable; si el negocio lo contradice, se indica qué cambiaría.
+**En resumen:** son puntos que el enunciado no define y que necesitamos fijar para avanzar. Cada uno
+indica qué cambiaría si resultara falso.
 
-| #   | Supuesto | Si fuera falso… |
-|-----|----------|-----------------|
-| S1  | **`eventVersion` es la revisión del pedido**, monotónica por `orderId`. La versión del *esquema* va en el nombre del tópico (`.v1`). Es la única lectura en la que los casos "mismo `orderId`+`eventVersion`" y "versión menor tras una mayor" tienen sentido. | Si fuera versión de esquema, el control de obsolescencia pasaría a `occurredAt` y el `eventVersion` solo seleccionaría el *deserializador*. |
-| S2  | El productor publica con **key = `orderId`**, por lo que todas las revisiones de un pedido caen en la misma partición y llegan en orden *dentro* de ella. La corrección **no depende** de esto (la garantía la da MongoDB), solo la eficiencia. | Más conflictos resueltos en la BD; mismo resultado final. |
-| S3  | **`unitPrice` del evento es la fuente de verdad** del precio (Products API no expone precio). Products API aporta existencia, estado, nombre/SKU y `taxCategory`. | Se agregaría precio al contrato de Products API y una regla de discrepancia. |
-| S4  | Un producto se consulta **por mercado**: un producto que no está disponible en el mercado del pedido responde `404` y se trata como inexistente. | — |
-| S5  | Cliente o producto inexistente (`404`) es un **rechazo de negocio** (`REJECTED`), no un fallo técnico: es definitivo y reintentar no cambia el resultado. | — |
-| S6  | Si **cualquier** consulta de enriquecimiento falla técnicamente (tras reintentos), el pedido queda `TECHNICAL_FAILURE`, aunque otra consulta ya muestre un motivo de rechazo. Un rechazo debe basarse en información completa, y un `TECHNICAL_FAILURE` es re-procesable. | — |
-| S7  | Un pedido rechazado reporta **todas** las razones de rechazo encontradas (no solo la primera), para que el distribuidor corrija en un solo intento. | — |
-| S8  | Un mensaje inválido (contrato) no se persiste como pedido: va a la DLT sin reintentos. | — |
-| S9  | `orders.processed.v1` se publica solo para `APPROVED` y `REJECTED` (como indica el enunciado). `TECHNICAL_FAILURE` se persiste y va a la DLT, pero no emite evento de negocio. | Se agregaría el estado al contrato de salida (cambio aditivo). |
-| S10 | `channel` es opcional e informativo; no participa en reglas. | — |
-| S11 | Los consumidores de `orders.processed.v1` **deduplican por `eventId`** (contrato *at-least-once* documentado). | — |
-| S12 | Una revisión nueva de un pedido ya `APPROVED` **reemplaza** el resultado vigente (es una corrección del pedido, no un segundo pedido). El historial queda en el documento. | Si el negocio exigiera inmutabilidad tras aprobar, la regla de versión rechazaría la revisión con una razón explícita. |
+| # | Supuesto | Si resultara falso… |
+|---|---|---|
+| S1 | **`eventVersion` es el número de revisión del pedido**: aumenta cada vez que se corrige el mismo `orderId`. La versión del *formato* del mensaje ya está en el nombre del tópico (`.v1`). Es la única lectura en la que los casos del enunciado *"mismo `orderId` y `eventVersion`"* y *"versión menor después de una mayor"* tienen sentido. | Se usaría la fecha `occurredAt` para decidir qué revisión es más nueva. |
+| S2 | Quien publica los pedidos usa `orderId` como clave del mensaje (lo recomienda el enunciado). Así, todas las revisiones de un pedido caen en la misma partición y llegan en orden. **La corrección no depende de esto**: la garantiza la base de datos. | Habría más conflictos que resolver en la base de datos, con el mismo resultado final. |
+| S3 | **El precio unitario que trae el pedido (`unitPrice`) es el precio válido.** Products API no informa precios. Products API aporta si el producto existe, su estado, nombre, SKU y categoría fiscal. | Se agregaría el precio a Products API y una regla para resolver diferencias. |
+| S4 | Los productos se consultan **por mercado**. Un producto que no se vende en el mercado del pedido se trata como inexistente (`404`). | — |
+| S5 | Un cliente o producto inexistente (`404`) es un **rechazo de negocio**, no un fallo técnico: reintentar no cambia el resultado. | — |
+| S6 | Si **cualquier** consulta falla técnicamente (tras los reintentos), el pedido queda en **fallo técnico**, aunque otra consulta ya muestre un motivo de rechazo. Un rechazo debe basarse en información completa, y un fallo técnico se puede reprocesar. | — |
+| S7 | Un rechazo informa **todos** los motivos encontrados, no solo el primero, para que el distribuidor corrija todo en un solo intento. | — |
+| S8 | Un mensaje que no cumple el contrato no se guarda como pedido (lo exige el enunciado) y va directo a la DLT, **sin reintentos**. | — |
+| S9 | En `orders.processed.v1` solo se publican pedidos **aprobados y rechazados**, como indica el enunciado. Los fallos técnicos se guardan y van a la DLT, pero no generan evento de negocio. | Se agregaría ese estado al contrato de salida (cambio compatible). |
+| S10 | El campo `channel` es opcional e informativo: no participa en ninguna regla. | — |
+| S11 | Quienes consumen `orders.processed.v1` **descartan duplicados** usando el identificador del evento (`eventId`). | — |
+| S12 | Una nueva revisión de un pedido ya aprobado **reemplaza** el resultado anterior: es una corrección del mismo pedido, no un segundo pedido. El historial queda guardado. | Si el negocio exigiera que un pedido aprobado no cambie, la revisión se rechazaría con un motivo explícito. |
 
 ---
 
 ## 3. Responsabilidades y límites de cada componente
+
+**En resumen:** cada servicio tiene una responsabilidad clara y las dependencias van en un solo
+sentido. order-processor consulta a los demás; ninguno lo consulta a él.
 
 ```
                        ┌──────────────────────────────┐
  orders.created.v1 ──▶ │        order-processor        │ ──▶ orders.processed.v1
       (Kafka)          │  Java 21 · Spring Boot 3.x    │ ──▶ orders.processing.dlt
                        └───┬──────────┬───────────┬───┘
-                 HTTP/JSON │          │ HTTP/JSON │ driver
+                 HTTP/JSON │          │ HTTP/JSON │
                            ▼          ▼           ▼
                    clients-api   products-api   MongoDB (orders)
                     (NestJS)        (Go)
 ```
 
-| Componente | Es dueño de | NO hace | Dependencias permitidas |
+| Componente | Es responsable de | No hace | Puede depender de |
 |---|---|---|---|
-| **order-processor** | Reglas de elegibilidad, impuestos, descuentos y redondeo; estado del pedido procesado; contratos `orders.processed.v1` y formato de la DLT | No es dueño de datos de clientes ni productos (solo guarda una *instantánea* en el resultado) | Kafka, MongoDB, clients-api, products-api |
-| **products-api** | Catálogo de productos por mercado; contrato `GET /products/{id}?market=` | No conoce pedidos, precios ni impuestos (solo la *categoría* fiscal) | Ninguna (datos semilla en memoria) |
-| **clients-api** | Datos comerciales del cliente; contrato `GET /clients/{id}` | No conoce pedidos ni reglas de descuento | Ninguna (datos semilla en memoria) |
-| **MongoDB `orders`** | Propiedad exclusiva de order-processor | Nadie más escribe; lectores externos usarían un API o el evento de salida | — |
-
-Las APIs no llaman a otros servicios: las dependencias van en un solo sentido, sin ciclos.
+| **order-processor** | Las reglas de elegibilidad, impuestos, descuentos y redondeo; el resultado de cada pedido; los contratos de salida y de la DLT | No es dueño de los datos de clientes ni productos: guarda solo una copia de lo que usó para decidir | Kafka, MongoDB, clients-api, products-api |
+| **products-api** | El catálogo de productos por mercado | No conoce pedidos, precios ni tasas de impuesto: solo la *categoría* fiscal del producto | Nada (datos de ejemplo en memoria) |
+| **clients-api** | Los datos comerciales del cliente | No conoce pedidos ni reglas de descuento | Nada (datos de ejemplo en memoria) |
+| **MongoDB (colección `orders`)** | Guardar los resultados | Solo order-processor escribe en ella. Otros sistemas se enteran por el evento de salida | — |
 
 ---
 
 ## 4. Capas, puertos y adaptadores (order-processor)
 
-Arquitectura hexagonal **pragmática**: un solo módulo Maven con paquetes separados y una prueba de
-**ArchUnit** que hace cumplir las dependencias en CI (invariante verificable, no convención).
+**En resumen:** las reglas de negocio se escriben en un núcleo que **no depende de ninguna
+tecnología** (Kafka, MongoDB, HTTP ni Spring). Las tecnologías se conectan al núcleo a través de
+**puertos**, que son interfaces definidas por el propio núcleo. Así:
+- una regla se prueba sin levantar infraestructura;
+- cambiar una tecnología no obliga a tocar las reglas.
+
+| Capa | Qué contiene | Ejemplo |
+|---|---|---|
+| **Dominio** | Reglas de negocio puras: validación, elegibilidad, impuestos, descuentos, redondeo | `OrderPricer` calcula los importes de un pedido |
+| **Aplicación** | El caso de uso que coordina los pasos, y los puertos | `ProcessOrderUseCase`: validar → consultar → decidir → guardar → publicar |
+| **Infraestructura** | Los adaptadores de cada tecnología y la configuración | El receptor de Kafka, los clientes HTTP, el repositorio de MongoDB |
 
 ```
 com.b2b.orders
 ├── domain                ← Java puro. Sin Spring, Kafka, Mongo, Jackson ni HTTP.
 │   ├── model             Order, OrderLine, Market, Money, ClientSnapshot, ProductSnapshot,
 │   │                     ProcessedOrder, OrderStatus, RejectionReason
-│   ├── validation        OrderValidator  → List<Violation>
-│   ├── eligibility       EligibilityPolicy → List<RejectionReason>
-│   └── pricing           TaxPolicy, DiscountPolicy, OrderPricer (BigDecimal, HALF_UP)
-├── application           Orquestación (casos de uso) + puertos
+│   ├── validation        OrderValidator
+│   ├── eligibility       EligibilityPolicy
+│   └── pricing           TaxPolicy, DiscountPolicy, OrderPricer
+├── application
 │   ├── ProcessOrderUseCase
-│   ├── port.in           ProcessOrderCommand (lo que entra al caso de uso)
+│   ├── port.in           ProcessOrderCommand
 │   └── port.out          ClientCatalog, ProductCatalog, OrderRepository,
 │                         ProcessedOrderPublisher, DeadLetterPublisher, Clock
-└── infrastructure        Adaptadores + configuración técnica
-    ├── kafka             Listener, DTOs de entrada/salida, mappers, DLT publisher, outbox relay
-    ├── http              RestClient de clients/products, DTOs externos, mappers, retry
-    ├── mongo             OrderDocument (modelo de persistencia), mapper, índices
-    └── config            Beans, propiedades tipadas, executors, observabilidad
+└── infrastructure
+    ├── kafka             Receptor, formatos de mensaje, envío a DLT, reenvío del outbox
+    ├── http              Clientes de clients-api y products-api, reintentos
+    ├── mongo             Formato del documento guardado, índices
+    └── config            Configuración, hilos, observabilidad
 ```
 
-**Tres representaciones, mapeos explícitos.** DTO externo (Kafka/HTTP) ↔ modelo de dominio ↔
-documento Mongo. Así un cambio en el contrato HTTP de clients-api o en el esquema de Mongo no toca el
-dominio. Los mapeos se escriben a mano: son pocos y explícitos, y una librería de mapeo no aporta
-nada a esta escala.
+**Regla de dependencias:** infraestructura → aplicación → dominio. El dominio no conoce a nadie. Es un
+solo módulo Maven, y una prueba automática (**ArchUnit**) falla si el dominio importa una tecnología.
+La regla se verifica, no depende de la buena voluntad.
 
-**Regla de dependencia:** `infrastructure → application → domain`. El dominio no conoce a nadie.
+**Tres representaciones de un mismo dato, con traducción explícita entre ellas:**
+- el formato del mensaje (Kafka/HTTP);
+- el modelo de dominio;
+- el documento guardado en MongoDB.
 
-Puertos de salida y su semántica:
+Si cambia el formato de un servicio externo o de la base de datos, el dominio no se toca. Las
+traducciones se escriben a mano: son pocas, y una librería no aportaría nada a esta escala.
 
-| Puerto | Contrato hacia la aplicación |
-|---|---|
-| `ClientCatalog.find(clientId)` | `Found(ClientSnapshot)` \| `NotFound` · lanza `TransientDependencyException` / `PermanentDependencyException` |
-| `ProductCatalog.find(productId, market)` | Igual que el anterior, por producto |
-| `OrderRepository.saveIfNewer(ProcessedOrder)` | Escritura condicional atómica → `Saved` \| `Duplicate` \| `Obsolete` \| `VersionConflict` |
-| `ProcessedOrderPublisher.publish(OutboxEvent)` | Publica y espera *ack* de Kafka (con timeout) |
-| `DeadLetterPublisher.send(original, failure)` | Preserva el mensaje original y agrega metadata |
+**Puertos de salida:**
+
+| Puerto | Qué hace | Qué responde |
+|---|---|---|
+| `ClientCatalog.find(clientId)` | Consulta un cliente | Encontrado (con sus datos) o no encontrado. Si hay un error técnico, lo informa como temporal o definitivo |
+| `ProductCatalog.find(productId, market)` | Consulta un producto en un mercado | Igual que el anterior |
+| `OrderRepository.saveIfNewer(resultado)` | Guarda el resultado solo si es una revisión más nueva, en una sola operación | Guardado, duplicado, obsoleto o conflicto de revisión |
+| `ProcessedOrderPublisher.publish(evento)` | Publica el resultado | Espera la confirmación de Kafka (con tiempo límite) |
+| `DeadLetterPublisher.send(original, fallo)` | Envía el mensaje a la DLT | Conserva el mensaje original y agrega el diagnóstico |
 
 ---
 
@@ -127,205 +175,231 @@ Puertos de salida y su semántica:
 
 ### 5.1 Flujo principal
 
-```
-1. Listener recibe el record (key=orderId). MDC ← orderId, eventId, partition, offset.
-2. Deserialización (ErrorHandlingDeserializer). JSON ilegible  → DLT(DESERIALIZATION), ack.
-3. Mapeo DTO → ProcessOrderCommand; OrderValidator.
-                                       Inválido → DLT(VALIDATION), ack. No se persiste.
-4. Pre-chequeo de idempotencia (lectura barata, NO es la garantía):
-      mismo eventId ya final            → DUPLICATE: re-dispara outbox si quedó PENDING; ack.
-      versión almacenada > entrante     → OBSOLETE: ack.
-      misma versión, otro eventId       → VERSION_CONFLICT: DLT; ack.
-5. Enriquecimiento: cliente + N productos en paralelo (virtual threads), cada llamada con timeout y retry.
-6. Dominio: EligibilityPolicy → REJECTED(razones) | OrderPricer → APPROVED(líneas, totales).
-7. OrderRepository.saveIfNewer(resultado + outbox PENDING)   ← garantía atómica (ver §6)
-      perdió la carrera → reclasificar como en el paso 4; ack.
-8. Publicar orders.processed.v1 (espera ack) → marcar outbox PUBLISHED.
-      falla la publicación → queda PENDING; el relay la reintenta. Se hace ack igualmente.
-9. Commit del offset (AckMode RECORD, auto-commit deshabilitado).
-```
+**En resumen:** recibir → validar → evitar trabajo repetido → consultar → decidir → guardar →
+publicar → confirmar.
+
+1. **Recibir** el pedido desde Kafka. A partir de aquí, cada registro de log incluye `orderId` y
+   `eventId`.
+2. **Leer** el mensaje. Si no es un JSON válido, se envía a la DLT (`DESERIALIZATION`).
+3. **Validar** el contrato. Si no lo cumple, se envía a la DLT (`VALIDATION`) y no se guarda.
+4. **Verificación previa** en la base de datos. Solo sirve para ahorrar consultas; **no es la
+   garantía** (esa está en el paso 7):
+   - mismo evento ya procesado → **duplicado**. Si su evento de salida quedó pendiente, se reintenta
+     publicarlo;
+   - ya existe una revisión más nueva → **obsoleto**, se ignora;
+   - misma revisión con otro evento → **conflicto**, se envía a la DLT.
+5. **Consultar** el cliente y los productos **en paralelo**, cada consulta con tiempo límite y
+   reintentos.
+6. **Decidir** con las reglas de negocio:
+   - si hay motivos de rechazo → **REJECTED**, con todos los motivos;
+   - si no los hay → se calculan los importes → **APPROVED**.
+7. **Guardar** el resultado junto con el evento de salida pendiente, en **una sola operación atómica**
+   (sección 6). Si otro proceso se adelantó, se clasifica como en el paso 4.
+8. **Publicar** en `orders.processed.v1` y marcar el evento como publicado. Si la publicación falla,
+   el evento queda pendiente y un proceso periódico lo reintenta (sección 7).
+9. **Confirmar** a Kafka que el mensaje se procesó (*commit* del offset).
 
 ### 5.2 Clasificación de errores
 
-| Categoría | Ejemplos | ¿Reintenta? | Estado del pedido | Destino |
+| Tipo de error | Ejemplos | ¿Se reintenta? | Estado del pedido | Destino |
 |---|---|---|---|---|
-| Deserialización | JSON corrupto | No | — (no se persiste) | DLT `DESERIALIZATION` |
-| Validación | falta `items`, `quantity ≤ 0`, moneda ≠ mercado | No | — (no se persiste) | DLT `VALIDATION` |
-| Rechazo de negocio | cliente `BLOCKED`, mercado distinto, producto `DISCONTINUED` | No | `REJECTED` | `orders.processed.v1` |
-| Recurso externo inexistente | `404` de cliente o producto | No | `REJECTED` (`CLIENT_NOT_FOUND` / `PRODUCT_NOT_FOUND`) | `orders.processed.v1` |
-| Externo transitorio | `429`, `500`, `502`, `503`, timeout, conexión rechazada | **Sí**, in-process | `TECHNICAL_FAILURE` si se agotan los intentos | DLT `EXTERNAL_TRANSIENT` |
-| Externo definitivo | `400`/`401`/`403`/otros 4xx, respuesta que viola el contrato | No | `TECHNICAL_FAILURE` | DLT `EXTERNAL_PERMANENT` |
-| Conflicto de versión | mismo `orderId`+`eventVersion`, distinto `eventId` | No | sin cambios (gana el primero) | DLT `VERSION_CONFLICT` |
-| Persistencia | MongoDB caído / timeout | **Sí**, error handler del contenedor con backoff (bloquea la partición) | — | DLT `PERSISTENCE` al agotar intentos |
-| Publicación de salida | Kafka no confirma `orders.processed.v1` | Sí, vía relay de outbox | sin cambios (ya persistido) | — (queda `PENDING`) |
-| Publicación a la DLT | Kafka no confirma la DLT | Sí, el contenedor reintenta el record completo (idempotente) | — | — |
+| Mensaje ilegible | JSON dañado | No | No se guarda | DLT `DESERIALIZATION` |
+| Mensaje inválido | Faltan las líneas, cantidad en cero, moneda que no corresponde al mercado | No | No se guarda | DLT `VALIDATION` |
+| Rechazo de negocio | Cliente bloqueado, mercado distinto, producto descontinuado | No | `REJECTED` | `orders.processed.v1` |
+| Cliente o producto inexistente | `404` | No | `REJECTED` | `orders.processed.v1` |
+| Fallo externo temporal | `429`, `500`, `502`, `503`, tiempo agotado, conexión rechazada | **Sí** | `TECHNICAL_FAILURE` si se agotan los intentos | DLT `EXTERNAL_TRANSIENT` |
+| Fallo externo definitivo | `400`, `401`, `403` u otro `4xx`; respuesta que no cumple el contrato | No | `TECHNICAL_FAILURE` | DLT `EXTERNAL_PERMANENT` |
+| Conflicto de revisión | Mismo `orderId` y `eventVersion` con distinto `eventId` | No | Sin cambios (se conserva el primero) | DLT `VERSION_CONFLICT` |
+| Base de datos no disponible | MongoDB caído o sin respuesta | **Sí**, con esperas crecientes, sin avanzar al siguiente mensaje | — | DLT `PERSISTENCE` si se agotan los intentos |
+| No se pudo publicar el resultado | Kafka no confirma `orders.processed.v1` | Sí, mediante el outbox | Sin cambios (ya está guardado) | Queda pendiente de publicar |
+| No se pudo enviar a la DLT | Kafka no confirma la DLT | Sí, se reprocesa el mensaje completo (es seguro, por idempotencia) | — | — |
 
-### 5.3 Política HTTP
+### 5.3 Política de llamadas HTTP
 
-| Parámetro | Valor inicial (configurable) | Razón |
+| Parámetro | Valor inicial (configurable) | Por qué |
 |---|---|---|
-| Connect timeout | 500 ms | Red interna; si no conecta rápido, está caído |
-| Read timeout | 2 s | Holgura sobre un p99 esperado de pocos cientos de ms |
-| Intentos máximos | 3 (1 + 2 reintentos) | Absorbe blips sin multiplicar latencia |
-| Backoff | exponencial 200 ms → ×2, con *jitter* | Evita reintentos sincronizados (*thundering herd*) |
-| `429` con `Retry-After` | Se respeta, con tope de 2 s | Si el tope no alcanza, se agota y va a `TECHNICAL_FAILURE` |
-| Presupuesto por mensaje | ≈ 10 s en el peor caso | Muy por debajo de `max.poll.interval.ms` (5 min) → no hay rebalanceo por lentitud |
+| Tiempo máximo para conectar | 500 ms | Es red interna: si no conecta rápido, el servicio está caído |
+| Tiempo máximo de respuesta | 2 s | Margen amplio sobre una respuesta normal de pocos cientos de milisegundos |
+| Intentos máximos | 3 (1 + 2 reintentos) | Absorbe fallas breves sin alargar demasiado el procesamiento |
+| Espera entre intentos | Empieza en 200 ms y se duplica, con una variación aleatoria | Evita que muchos procesos reintenten al mismo tiempo |
+| `429` con `Retry-After` | Se respeta la espera indicada, hasta 2 s | Si no alcanza, se agotan los intentos y el pedido queda en fallo técnico |
+| Tiempo máximo por pedido | ≈ 10 s en el peor caso | Muy por debajo del límite de Kafka (5 min), que si se supera reasigna el trabajo a otra instancia |
 
-**Nunca se reintentan:** validación, rechazos de negocio, `404`, otros `4xx`, violaciones de contrato
-ni conflictos de versión.
+**Nunca se reintentan:** mensajes inválidos, rechazos de negocio, `404`, otros `4xx`, respuestas que
+no cumplen el contrato ni conflictos de revisión.
 
-**Respuesta parcial o interrupción:**
-- Las consultas a productos corren en paralelo. Si una falla técnicamente, se cancelan las restantes y
-  el pedido completo queda `TECHNICAL_FAILURE`: nunca se persiste un pedido con líneas parcialmente
-  enriquecidas.
-- Si el proceso muere a mitad de camino, el offset no se confirmó y Kafka re-entrega el mensaje. La
-  idempotencia (§6) absorbe la re-entrega.
-- En apagado controlado, el contenedor deja de consumir y termina el record en curso antes de cerrar.
+**Si una consulta falla a mitad de camino:**
+- Las consultas de productos van en paralelo. Si una falla técnicamente, se cancelan las demás y el
+  pedido completo queda en fallo técnico. **Nunca se guarda un pedido con información a medias.**
+- Si el proceso se detiene en medio de un pedido, el mensaje no se confirmó y Kafka lo vuelve a
+  entregar. La idempotencia (sección 6) evita que se duplique.
+- En un apagado controlado, el servicio deja de recibir mensajes y termina el que está procesando.
 
 ### 5.4 Formato de la DLT (`orders.processing.dlt`)
 
-- El **valor original se preserva byte a byte** y la key se mantiene (`orderId`, si existía).
-- La metadata viaja en **headers**, para no alterar el mensaje y permitir re-inyectarlo tal cual:
+- El **mensaje original se conserva sin cambios**, con su misma clave. Así se puede reprocesar
+  publicándolo de nuevo.
+- El diagnóstico viaja en los **encabezados** del mensaje:
 
-| Header | Contenido |
+| Encabezado | Contenido |
 |---|---|
-| `x-order-id`, `x-event-id` | Si pudieron obtenerse |
-| `x-error-category` | `DESERIALIZATION`, `VALIDATION`, `EXTERNAL_TRANSIENT`, `EXTERNAL_PERMANENT`, `VERSION_CONFLICT`, `PERSISTENCE` |
-| `x-error-cause` | Resumen corto, sin trazas completas ni datos sensibles |
+| `x-order-id`, `x-event-id` | Identificadores del pedido y del evento, si se pudieron leer |
+| `x-error-category` | `DESERIALIZATION`, `VALIDATION`, `EXTERNAL_TRANSIENT`, `EXTERNAL_PERMANENT`, `VERSION_CONFLICT` o `PERSISTENCE` |
+| `x-error-cause` | Causa resumida, sin trazas técnicas ni datos sensibles |
 | `x-attempts` | Cantidad de intentos |
-| `x-failed-at` | Timestamp ISO-8601 UTC |
+| `x-failed-at` | Fecha y hora del fallo (UTC) |
 | `x-component` | `order-processor` |
-| `kafka_dlt-original-topic`, `-partition`, `-offset` | Headers estándar de Spring Kafka |
+| `kafka_dlt-original-topic`, `-partition`, `-offset` | Ubicación del mensaje original (los agrega Spring Kafka) |
 
-No se registran secretos, cuerpos HTTP completos ni datos personales.
+No se registran secretos, respuestas completas de otros servicios ni datos personales.
 
 ---
 
 ## 6. Estrategia de idempotencia y concurrencia
 
+**En resumen:** cada pedido tiene **un único documento** en la base de datos, identificado por su
+`orderId`. Toda escritura es **una sola operación** que solo tiene efecto si trae una revisión más
+nueva. Por eso, aunque el mismo pedido llegue varias veces o se procese en paralelo, solo una
+escritura tiene efecto.
+
 ### 6.1 Modelo de concurrencia (detalle en ADR-001)
 
-- Listener **imperativo** de Spring Kafka. `concurrency` = número de particiones asignadas.
-- Dentro de una partición el procesamiento es **secuencial**, lo que preserva el orden por `orderId` (S2).
-- El *fan-out* de consultas HTTP de un pedido usa **virtual threads** (Java 21): llamadas bloqueantes
-  simples, baratas y en paralelo, sin WebFlux.
+- Kafka reparte los pedidos en particiones, y el servicio procesa varias particiones en paralelo.
+- **Dentro de una partición, los pedidos se procesan de a uno**, en orden. Así se respeta el orden de
+  las revisiones de un mismo pedido (S2).
+- Las consultas de un pedido (cliente y productos) se hacen en paralelo con **virtual threads**
+  (Java 21): hilos livianos que permiten escribir código simple y secuencial sin perder rendimiento.
 
-### 6.2 Garantía: un documento por pedido + escritura condicional atómica
+### 6.2 La garantía: un documento por pedido y una escritura condicional atómica
 
-Colección `orders` con `_id = orderId`. La unicidad del `_id` es la restricción que garantiza que no
-existan dos resultados para el mismo pedido. La escritura es **una sola operación atómica** de MongoDB:
+El identificador del documento es el `orderId`, y la base de datos no permite dos documentos con el
+mismo identificador. La escritura es **una sola operación** de MongoDB:
 
 ```js
 updateOne(
   { _id: orderId,
     $or: [ { eventVersion: { $lt: incomingVersion } },                    // revisión más nueva
-           { eventVersion: incomingVersion, eventId: incomingEventId,     // re-proceso del mismo
-             status: "TECHNICAL_FAILURE" } ] },                           //   evento tras fallo técnico
+           { eventVersion: incomingVersion, eventId: incomingEventId,     // reproceso del mismo evento
+             status: "TECHNICAL_FAILURE" } ] },                           //   después de un fallo técnico
   { $set: { ...resultado, outbox: {...PENDING} }, $push: { history: {$each:[...], $slice:-20} } },
   { upsert: true })
 ```
 
-- Si el documento **no existe**, el upsert lo inserta.
-- Si existe y **no cumple** el filtro, el upsert intenta insertar otro con el mismo `_id`: MongoDB lanza
-  `DuplicateKey`. Eso significa *"no aplicaste ningún efecto"*. Se lee el documento vigente y se
-  clasifica el caso.
-- Dos hilos o instancias compitiendo por el mismo pedido no pueden ganar ambos: el motor serializa
-  las escrituras sobre un mismo documento.
+Cómo se comporta:
 
-> El pre-chequeo del paso 4 solo evita llamadas HTTP innecesarias. **La corrección depende únicamente
-> de la escritura condicional**; por eso el pre-chequeo no constituye un `exists + save`.
+- **El pedido no existe:** se crea.
+- **El pedido existe y la escritura trae una revisión más nueva:** se actualiza.
+- **El pedido existe y la escritura no cumple la condición:** MongoDB intenta crear otro documento con
+  el mismo identificador y lo rechaza (`DuplicateKey`). Eso significa *"no hubo ningún efecto"*.
+  Entonces se lee el documento vigente para saber si fue un duplicado, un obsoleto o un conflicto.
+- **Dos procesos escriben el mismo pedido al mismo tiempo:** la base de datos aplica las escrituras de
+  a una, así que no pueden ganar ambos.
 
-### 6.3 Comportamiento en los tres casos del enunciado
+> El enunciado advierte que *"verificar si existe y luego guardar"* no basta cuando hay concurrencia.
+> La verificación previa del paso 4 solo ahorra consultas. **La garantía depende únicamente de esta
+> escritura condicional.**
 
-| Caso | Resultado | Efecto |
+### 6.3 Los tres casos del enunciado
+
+| Caso | Resultado | Qué pasa |
 |---|---|---|
-| 1. Mismo `eventId` repetido | `DUPLICATE` | Ninguno nuevo. Si su outbox quedó `PENDING`, se re-publica **el mismo** evento (mismo `eventId` de salida). Métrica `duplicate`. |
-| 2. Mismo `orderId`+`eventVersion`, distinto `eventId` | `VERSION_CONFLICT` | Gana el primero que escribió. El segundo no tiene efecto y va a la DLT: es una violación del contrato del productor que alguien debe investigar. |
-| 3. Versión menor tras una mayor | `OBSOLETE` | Se ignora con log y métrica. Nunca sobrescribe el resultado más nuevo. |
-| Re-proceso desde DLT de un `TECHNICAL_FAILURE` | Permitido | Mismo `eventId` y misma versión: el filtro lo admite y lleva el pedido a su estado final. |
+| 1. El mismo `eventId` llega repetido | **Duplicado** | No se genera ningún efecto nuevo. Si su evento de salida quedó pendiente, se publica **el mismo** evento (con el mismo `eventId`). Se registra en métricas. |
+| 2. Mismo `orderId` y `eventVersion`, pero distinto `eventId` | **Conflicto de revisión** | Se conserva el primero que se guardó. El segundo va a la DLT: es un error de quien publica los pedidos y alguien debe investigarlo. |
+| 3. Llega una revisión menor después de una mayor | **Obsoleto** | Se ignora y se registra. Nunca reemplaza al resultado más nuevo. |
+| Reproceso desde la DLT de un pedido en fallo técnico | Permitido | Mismo `eventId` y misma revisión: la condición de escritura lo admite y lleva el pedido a su resultado final. |
 
-### 6.4 Política de commit de offsets
+### 6.4 Cuándo se confirma un mensaje a Kafka
 
-- `enable.auto.commit=false`, `AckMode.RECORD`: el offset se confirma solo cuando el record terminó
-  (persistido, o enviado a la DLT).
-- Semántica resultante: **at-least-once**. La re-entrega es segura por §6.2.
-- Los errores no manejados (persistencia) los gestiona `DefaultErrorHandler`: backoff exponencial
-  **bloqueando la partición** (preserva el orden). Al agotarse, el record va a la DLT y se confirma.
+- Un mensaje se confirma **solo cuando terminó su procesamiento**: guardado, o enviado a la DLT.
+  La confirmación automática de Kafka está desactivada.
+- Resultado: si el proceso se interrumpe, el mensaje se vuelve a entregar (*at-least-once*). Es seguro
+  gracias a la escritura condicional (6.2).
+- Si la base de datos no está disponible, el mensaje se reintenta con esperas crecientes **sin avanzar
+  al siguiente** de esa partición, para no romper el orden. Si se agotan los intentos, va a la DLT y
+  se confirma.
 
 ---
 
 ## 7. Consistencia entre MongoDB y Kafka (detalle en ADR-002)
 
-**Problema:** MongoDB y Kafka no comparten transacción, así que "persistir y publicar" puede quedar a
-medias.
+**En resumen:** MongoDB y Kafka no se pueden actualizar en una misma operación, así que "guardar y
+publicar" podría quedar a medias. Para evitarlo, el evento de salida se guarda **dentro del mismo
+documento del pedido**, en la misma escritura, y se publica después. Si la publicación falla, el
+evento sigue guardado y un proceso periódico lo vuelve a intentar.
 
-**Decisión: outbox embebido en el mismo documento del pedido.**
+Cómo funciona:
 
-- El resultado y el evento de salida pendiente se escriben en la **misma operación atómica** (§6.2),
-  dentro de un solo documento. No requiere transacciones multi-documento ni réplica.
-- Tras persistir, se publica de forma síncrona y se marca `outbox.status = PUBLISHED`. La marca es
-  condicional al `outbox.eventId`, para no marcar un evento que una revisión más nueva ya reemplazó.
-- Un **relay** programado busca `outbox.status = PENDING` con más de *N* segundos de antigüedad y los
-  re-publica (índice parcial sobre ese campo).
-- El `eventId` de salida es **determinístico**: UUID basado en nombre a partir de `sourceEventId`. Toda
-  re-publicación del mismo resultado lleva el mismo `eventId`, y los consumidores deduplican (S11).
+1. El resultado y el evento pendiente se guardan juntos en **una sola escritura** (sección 6.2). No
+   hacen falta transacciones de base de datos.
+2. Después se publica el evento y se marca como `PUBLISHED`. La marca solo se aplica si el evento
+   guardado sigue siendo el mismo; así no se marca uno que una revisión más nueva ya reemplazó.
+3. Un **proceso periódico** busca eventos pendientes con más de *N* segundos de antigüedad y los
+   publica.
+4. El identificador del evento de salida se **calcula siempre igual** a partir del evento de entrada.
+   Si un evento se publica dos veces, ambas copias tienen el mismo identificador y el consumidor
+   descarta la repetida (S11).
 
-| Estado inconsistente del enunciado | Cómo se evita / maneja |
+| Situación que el enunciado pide evitar | Cómo se evita |
 |---|---|
-| Pedido persistido sin evento de salida | Imposible de forma permanente: el evento vive en el documento como `PENDING` hasta publicarse (relay). Ventana máxima ≈ intervalo del relay. |
-| Evento publicado sin pedido persistido | Imposible: se publica solo **después** de que la escritura atómica fue confirmada. |
-| Más de un efecto de negocio por pedido | Un documento por `orderId` + escritura condicional. Las re-publicaciones comparten `eventId` (efecto idempotente en consumidores). |
+| Pedido guardado sin evento de salida | No puede quedar así de forma permanente: el evento queda guardado como pendiente hasta publicarse. La demora máxima es el intervalo del proceso periódico. |
+| Evento publicado sin pedido guardado | Imposible: solo se publica **después** de confirmar la escritura. |
+| Más de un efecto de negocio para el mismo pedido | Un único documento por pedido y escritura condicional. Las publicaciones repetidas tienen el mismo identificador. |
 
-**Trade-off aceptado:** si la revisión *v2* llega antes de que el relay publique *v1*, el evento de
-*v1* se reemplaza y nunca se emite. Los consumidores ven el último estado del pedido, no cada revisión
-intermedia. Es aceptable porque el contrato representa *el estado del pedido*. Si el negocio exigiera
-cada revisión, el outbox pasaría a una colección propia con transacción (ver §11).
+**Costo aceptado:** si llega la revisión *v2* antes de que se publique la *v1*, el evento de *v1* se
+reemplaza y nunca se publica. Los consumidores reciben el **estado vigente** del pedido, no cada
+revisión intermedia. Es aceptable porque el evento representa el estado del pedido. Si el negocio
+necesitara cada revisión, el outbox pasaría a una colección propia con transacciones (sección 11).
 
 ---
 
 ## 8. Compatibilidad y evolución de contratos
 
-### 8.1 Ownership
+**En resumen:** cada contrato tiene un dueño. Los cambios compatibles se publican sin afectar a nadie,
+y los incompatibles se publican como una versión nueva que convive con la anterior.
 
-| Contrato | Dueño (productor) | Consumidores | Ubicación |
+### 8.1 Quién es dueño de cada contrato
+
+| Contrato | Dueño | Quién lo usa | Ubicación propuesta |
 |---|---|---|---|
-| `orders.created.v1` | Equipo de captura de pedidos (externo a esta prueba; supuesto) | order-processor | `contracts/events/orders.created.v1.schema.json` |
-| `orders.processed.v1` | order-processor | Sistemas aguas abajo | `contracts/events/orders.processed.v1.schema.json` |
-| DLT (`orders.processing.dlt`) | order-processor | Operación / soporte | `contracts/events/orders.processing.dlt.md` |
+| `orders.created.v1` | El sistema que publica los pedidos (**supuesto**: el enunciado no lo identifica) | order-processor | `contracts/events/orders.created.v1.schema.json` |
+| `orders.processed.v1` | order-processor | Sistemas posteriores | `contracts/events/orders.processed.v1.schema.json` |
+| DLT (`orders.processing.dlt`) | order-processor | Soporte / operación | `contracts/events/orders.processing.dlt.md` |
 | `GET /products/{id}?market=` | products-api | order-processor | `contracts/http/products-api.openapi.yaml` |
 | `GET /clients/{id}` | clients-api | order-processor | `contracts/http/clients-api.openapi.yaml` |
-| Cuerpo de error HTTP | Estándar compartido de plataforma | Todos | RFC 9457 *Problem Details* + extensión `code` |
+| Formato de error HTTP | Estándar común de la plataforma | Todas las APIs | Estándar RFC 9457 (*Problem Details*) con un campo `code` adicional |
 
-### 8.2 Reglas de evolución
+### 8.2 Cómo evolucionan
 
-- **Cambios aditivos** (campo opcional nuevo, nuevo valor *informativo*) se publican en la misma
-  versión. Los consumidores son *tolerant readers*: ignoran campos desconocidos
-  (`FAIL_ON_UNKNOWN_PROPERTIES=false`).
-- **Nuevo valor de enum con significado de negocio** (p. ej. `segment: DISTRIBUTOR`) **se considera
-  rompiente**: el consumidor debe saber tratarlo. Mientras tanto, un valor desconocido se trata como
-  violación de contrato (`EXTERNAL_PERMANENT`), no se adivina.
+- **Cambios compatibles** (agregar un dato opcional, agregar un valor solo informativo): se publican
+  en la misma versión. Los consumidores ignoran los datos que no conocen.
+- **Un valor nuevo con significado de negocio** (por ejemplo, un nuevo segmento de cliente) **se
+  considera incompatible**, porque el consumidor necesita saber qué hacer con él. Mientras no lo
+  sepa, lo trata como una respuesta que no cumple el contrato, sin adivinar.
 - **Cambios incompatibles:**
-  - Eventos: tópico nuevo (`orders.created.v2`), con período de doble publicación y retiro
-    coordinado de `v1`.
-  - HTTP: prefijo de ruta `/v2`.
-  - Nunca se cambia la semántica de un campo existente.
+  - en eventos, un tópico nuevo (`orders.created.v2`), con publicación en ambas versiones hasta
+    retirar la anterior de forma coordinada;
+  - en APIs, una ruta nueva con prefijo `/v2`;
+  - nunca se cambia el significado de un dato existente.
 - **Validación en CI:**
-  - Lint de OpenAPI y JSON Schema.
-  - El proveedor valida sus respuestas reales contra su OpenAPI en sus tests.
-  - El consumidor valida contra los mismos esquemas los *stubs* que usa en sus tests (WireMock).
-  - Detección de cambios rompientes contra `main` (`oasdiff` / comparación de esquemas).
-- **Coordinación entre equipos:** el proveedor abre el PR del contrato **primero**, con el equipo
-  consumidor como *code owner* obligatorio de `contracts/`. Ese PR no se fusiona sin aprobación de
-  ambas partes. Después, cada equipo implementa contra el contrato aprobado en paralelo.
+  - revisión automática del formato de los contratos;
+  - cada proveedor comprueba en sus pruebas que sus respuestas reales cumplen su contrato;
+  - el consumidor comprueba con el mismo contrato las respuestas simuladas que usa en sus pruebas;
+  - detección automática de cambios incompatibles contra la rama principal.
+- **Coordinación entre equipos:**
+  1. El proveedor propone el cambio del contrato **antes** que el código.
+  2. El equipo consumidor debe aprobarlo; sin esa aprobación no se integra.
+  3. Después, cada equipo implementa en paralelo contra el contrato aprobado.
 
-### 8.3 Información que no debe filtrarse
+### 8.3 Información que no debe salir de cada servicio
 
-- **products-api** no expone costos, proveedores, márgenes ni stock interno: solo lo que el consumidor
-  necesita para decidir.
-- **clients-api** no expone identificadores fiscales, contactos ni límites de crédito.
-- **order-processor** guarda una *instantánea mínima* del cliente (id, nombre, segmento, régimen,
-  mercado) y en el evento de salida publica **solo** importes y estado, sin datos fiscales del cliente.
-- **Errores HTTP** no devuelven trazas de pila ni detalles internos.
+- **products-api** expone solo lo que el pedido necesita para decidir. El resto de la información del
+  catálogo queda dentro del servicio.
+- **clients-api** expone solo los datos comerciales que usan las reglas. El resto de la información
+  del cliente queda dentro del servicio.
+- **order-processor** guarda una copia mínima del cliente (identificador, nombre, segmento, régimen
+  y mercado). El evento de salida publica **solo** estado, importes y motivos, sin datos fiscales del
+  cliente.
+- **Los errores HTTP** nunca muestran trazas técnicas ni detalles internos.
 
 ---
 
@@ -333,36 +407,42 @@ cada revisión, el outbox pasaría a una colección propia con transacción (ver
 
 | Riesgo | Impacto | Mitigación |
 |---|---|---|
-| Productor no usa `orderId` como key | Revisiones fuera de orden entre particiones | La corrección la da la escritura condicional; queda documentado en el contrato de entrada |
-| Dependencia caída de forma prolongada | Muchos `TECHNICAL_FAILURE` + DLT inundada | Re-proceso idempotente desde la DLT. Siguiente paso: *circuit breaker* para fallar rápido |
-| MongoDB caído | Partición bloqueada (por diseño) → lag | Alerta por lag del consumidor; backoff acotado y luego DLT |
-| Error de redondeo / regla fiscal | Montos incorrectos facturados | Tests parametrizados por mercado × categoría × régimen; caso del enunciado como prueba de aceptación |
-| Valor de enum nuevo en APIs | Pedidos en `TECHNICAL_FAILURE` | Contrato + CI de compatibilidad; métrica por categoría de error |
-| Pérdida de revisión intermedia en outbox (§7) | Consumidor no ve *v1* | Trade-off documentado |
-| `unitPrice` con `double` | Errores de precisión | Jackson con `USE_BIG_DECIMAL_FOR_FLOATS` desde la deserialización |
-| Regresión de arquitectura (dominio importando Spring) | Pérdida de aislamiento | Test de ArchUnit en CI |
+| Quien publica los pedidos no usa `orderId` como clave | Las revisiones de un pedido llegan en desorden | La escritura condicional garantiza el resultado correcto igualmente. La recomendación queda documentada en el contrato |
+| Un servicio de consulta cae por mucho tiempo | Muchos pedidos en fallo técnico y una DLT llena | Reproceso seguro desde la DLT. Siguiente paso: un *circuit breaker* que deje de llamar a un servicio caído |
+| MongoDB cae | Los pedidos se detienen en su partición (por diseño) y se acumulan | Alerta por acumulación de mensajes pendientes; reintentos acotados y luego DLT |
+| Error en el redondeo o en una regla fiscal | Importes incorrectos | Pruebas por mercado, categoría fiscal y régimen; el ejemplo del enunciado como prueba de aceptación |
+| Un servicio agrega un valor nuevo a una lista (por ejemplo, un segmento) | Pedidos en fallo técnico | Contrato versionado y CI; métrica por tipo de error |
+| Se pierde una revisión intermedia en el outbox (sección 7) | El consumidor no ve la *v1* | Costo aceptado y documentado |
+| Precios leídos como números de punto flotante | Errores de centavos | Los importes se leen como decimales exactos desde la entrada del mensaje |
+| El dominio empieza a depender de una tecnología | Se pierde el aislamiento de las reglas | Prueba automática de arquitectura (ArchUnit) en CI |
 
 ---
 
 ## 10. Estrategia de pruebas
 
+**En resumen:** las reglas de negocio se prueban en detalle y sin infraestructura. Los casos difíciles
+(duplicados, concurrencia y fallos) se prueban con infraestructura real en contenedores.
+
 | Nivel | Qué prueba | Herramientas |
 |---|---|---|
-| Dominio (unitarias) | Cálculo por mercado × categoría fiscal, exención por régimen, descuento mayorista (19/20/21 u.), redondeo y agregación, elegibilidad, validaciones y casos límite, **caso del enunciado** | JUnit 5, `@ParameterizedTest`, AssertJ |
-| Aplicación | Orquestación con *fakes* de puertos: rechazo vs. fallo técnico, clasificación de errores, duplicados/obsoletos | JUnit 5 |
-| Arquitectura | El dominio no depende de Spring/Kafka/Mongo/Jackson | ArchUnit |
-| Adaptador HTTP | Timeouts, retry en 429/5xx, no-retry en 404/400, `Retry-After`, respuesta inválida | WireMock |
-| Adaptador Mongo | Escritura condicional: duplicado, obsoleto, conflicto, **N hilos concurrentes con el mismo evento → exactamente un efecto** | Testcontainers (MongoDB) |
-| Integración end-to-end | Publicar en Kafka → documento en Mongo + evento de salida; duplicado sin doble efecto; inválido a DLT; fallo transitorio → `TECHNICAL_FAILURE` + DLT; caída de publicación → relay | Testcontainers (Kafka + MongoDB) + WireMock |
-| products-api | Servicio (tabla de casos) + handler (`httptest`): 200/400/404, cuerpo de error, cancelación por contexto | `testing`, `httptest` |
-| clients-api | Servicio unitario + endpoint (e2e): 200/400/404, cuerpo de error | Jest, Supertest |
+| Dominio | Cálculo por mercado y categoría fiscal; exención por régimen; descuento mayorista (19, 20 y 21 unidades); redondeo y totales; elegibilidad; validaciones y casos límite; el ejemplo del enunciado | JUnit 5, pruebas parametrizadas, AssertJ |
+| Aplicación | Coordinación con servicios simulados: rechazo frente a fallo técnico, clasificación de errores, duplicados y obsoletos | JUnit 5 |
+| Arquitectura | Que el dominio no dependa de Spring, Kafka, MongoDB ni Jackson | ArchUnit |
+| Llamadas HTTP | Tiempos límite; reintentos ante `429` y `5xx`; ningún reintento ante `404` o `400`; `Retry-After`; respuestas inválidas | WireMock |
+| Base de datos | Escritura condicional: duplicado, obsoleto, conflicto, y **N procesos con el mismo evento al mismo tiempo producen exactamente un efecto** | Testcontainers (MongoDB) |
+| Integración completa | Publicar en Kafka y verificar el documento y el evento de salida; duplicado sin doble efecto; mensaje inválido a la DLT; fallo temporal a fallo técnico y DLT; falla de publicación recuperada por el outbox | Testcontainers (Kafka y MongoDB), WireMock |
+| products-api | Casos de la consulta y del handler: `200`, `400`, `404`, formato de error, cancelación | `testing`, `httptest` |
+| clients-api | Servicio y endpoint: `200`, `400`, `404`, formato de error | Jest, Supertest |
 
-**Simulación de fallos:**
-- En las pruebas Java, con WireMock.
-- En ejecución local (docker-compose), las APIs aceptan **IDs semilla de falla** solo si
-  `FAULT_INJECTION_ENABLED=true`. Por ejemplo, `PRD-FAIL-503` devuelve 503, `PRD-SLOW` excede el
-  timeout y `CLI-FAIL-429` devuelve 429.
-- Así se demuestran retry, `TECHNICAL_FAILURE` y DLT publicando un evento real.
+**Cómo se simulan fallos:**
+- En las pruebas de order-processor, con WireMock.
+- En la ejecución local (docker-compose), las APIs aceptan identificadores especiales que provocan
+  fallos, solo si se activa `FAULT_INJECTION_ENABLED=true`. Por ejemplo:
+  - `PRD-FAIL-503` responde `503`;
+  - `PRD-SLOW` tarda más que el tiempo límite;
+  - `CLI-FAIL-429` responde `429`.
+
+  Así se pueden demostrar los reintentos, el fallo técnico y la DLT con un pedido real.
 
 ---
 
@@ -370,38 +450,40 @@ cada revisión, el outbox pasaría a una colección propia con transacción (ver
 
 | Alternativa | Por qué se descartó |
 |---|---|
-| WebFlux / Reactor | Complejidad cognitiva y de depuración sin beneficio: el throughput lo limita la partición, y virtual threads dan concurrencia barata con código bloqueante simple (ADR-001) |
-| `@RetryableTopic` (reintentos no bloqueantes por tópicos) | Rompe el orden por `orderId` y agrega tópicos. Para fallos cortos basta el retry in-process |
-| Transacciones de Kafka / *exactly-once* | No cubren la escritura en MongoDB, así que no resuelven el problema real |
-| Outbox en colección separada + transacción multi-documento | Requiere *replica set* y más piezas. El outbox embebido logra atomicidad con una sola escritura (ADR-002) |
-| CDC (Debezium) para el outbox | Infraestructura desproporcionada para el alcance |
-| Colección separada `processed_events` para dedupe | Segunda escritura a coordinar. El documento del pedido ya contiene `eventId` + versión |
-| Multi-módulo Maven para aislar el dominio | Más ceremonia. ArchUnit logra la misma garantía verificable con menos estructura |
-| Avro + Schema Registry | Valioso a escala. Aquí JSON + JSON Schema versionado es suficiente (queda como opcional) |
-| Framework web en Go (gin/echo) | Go 1.22 ya enruta por método y patrón en `net/http`. Un endpoint no justifica una dependencia |
-| Base de datos en las APIs | No requerida. El repositorio en memoria queda detrás de una interfaz reemplazable |
-| Caché de productos / Redis | Sin evidencia de necesidad. Agrega invalidación y estado. Opcional si hubiera presión de latencia |
-| Resilience4j *circuit breaker* | Útil, pero no imprescindible para la primera versión. Siguiente paso documentado. Solo se usa el módulo de retry |
+| Programación reactiva (WebFlux / Reactor) | Más difícil de leer y depurar, sin beneficio real: el rendimiento lo limita el orden por partición, y los virtual threads dan paralelismo con código simple (ADR-001) |
+| Reintentos mediante tópicos adicionales (`@RetryableTopic`) | Rompe el orden de las revisiones de un pedido y agrega tópicos. Para fallas breves bastan los reintentos dentro del proceso |
+| Transacciones de Kafka (*exactly-once*) | No incluyen la escritura en MongoDB, así que no resuelven el problema real |
+| Outbox en una colección separada con transacción | Requiere configurar MongoDB en *replica set* y más piezas. Guardar el evento en el mismo documento logra lo mismo con una sola escritura (ADR-002) |
+| Captura de cambios de la base de datos (Debezium) | Infraestructura desproporcionada para el alcance |
+| Colección aparte para registrar eventos procesados | Sería una segunda escritura que coordinar. El documento del pedido ya guarda el `eventId` y la revisión |
+| Varios módulos Maven para aislar el dominio | Más estructura de la necesaria. La prueba de arquitectura (ArchUnit) da la misma garantía con menos esfuerzo |
+| Avro con Schema Registry | Valioso a gran escala. Aquí alcanza con JSON y JSON Schema versionado (queda como opcional) |
+| Framework web en Go (gin, echo) | Desde Go 1.22, la librería estándar ya enruta por método y ruta. Un solo endpoint no justifica una dependencia |
+| Base de datos en las APIs | El enunciado no la exige. Los datos en memoria quedan detrás de una interfaz que se puede reemplazar |
+| Caché de productos o Redis | No hay evidencia de que haga falta, y agrega estado e invalidación. Opcional si la latencia lo pidiera |
+| *Circuit breaker* (Resilience4j) | Útil, pero no imprescindible en la primera versión. Queda como siguiente paso; solo se usan los reintentos |
 
 ---
 
 ## 12. Plan de implementación incremental
 
-Cada paso deja el repositorio compilando y con pruebas en verde (un commit o más por paso).
+**En resumen:** primero los acuerdos (documentación y contratos), luego los servicios pequeños, luego
+el núcleo de negocio y por último la integración. Cada paso deja el repositorio funcionando y con
+pruebas en verde.
 
-| # | Paso | Entregable verificable |
+| # | Paso | Qué se puede verificar al terminar |
 |---|---|---|
-| 1 | Base del repo + esta propuesta + ADR-001/002 | Documentación revisada |
-| 2 | `contracts/` | JSON Schemas de eventos, OpenAPI de ambas APIs, error común, ejemplos |
-| 3 | products-api (Go) | `go test ./...` verde, healthcheck, apagado controlado, ≥ 10 productos semilla |
-| 4 | clients-api (NestJS) | `npm test` + e2e verdes, healthcheck, ≥ 6 clientes semilla |
-| 5 | order-processor — dominio | Tests unitarios de reglas y cálculo (incluye el caso del enunciado) + ArchUnit |
-| 6 | order-processor — aplicación + adaptadores | Caso de uso, HTTP con retry, Mongo condicional, Kafka, DLT, outbox/relay |
-| 7 | Integración | Testcontainers: happy path, duplicados, concurrencia, fallos, DLT |
-| 8 | Ejecución local | `docker-compose.yml`, scripts para publicar y verificar, README |
-| 9 | Observabilidad y documentos finales | Logs estructurados, métricas, runbook de investigación, `implementation-notes.md`, `technical-leadership.md`, uso de IA |
-| 10 | Opcionales (si hay tiempo) | Contract tests en CI, prueba de carga pequeña, circuit breaker |
+| 1 | Repositorio base, esta propuesta y los ADR-001 y 002 | Documentación revisada |
+| 2 | Contratos | Formatos de los eventos y de ambas APIs, formato de error común y ejemplos |
+| 3 | products-api (Go) | `go test ./...` en verde, healthcheck, apagado controlado, al menos 10 productos de ejemplo |
+| 4 | clients-api (NestJS) | `npm test` y pruebas de endpoint en verde, healthcheck, al menos 6 clientes de ejemplo |
+| 5 | order-processor: dominio | Pruebas de reglas y cálculo (incluido el ejemplo del enunciado) y prueba de arquitectura |
+| 6 | order-processor: aplicación y adaptadores | Caso de uso, HTTP con reintentos, escritura condicional en MongoDB, Kafka, DLT y outbox |
+| 7 | Integración | Pruebas con contenedores: flujo normal, duplicados, concurrencia, fallos y DLT |
+| 8 | Ejecución local | `docker-compose.yml`, comandos para publicar un pedido y verificar el resultado, README |
+| 9 | Observabilidad y documentos finales | Logs estructurados, métricas, guía para investigar un pedido, `implementation-notes.md`, `technical-leadership.md`, uso de IA |
+| 10 | Opcionales (si hay tiempo) | Pruebas de contrato en CI, prueba de carga pequeña, *circuit breaker* |
 
-**Si el tiempo no alcanza**, se recorta desde abajo: el 10 completo, y del 9 solo se conservan las
-métricas mínimas. Los pasos 5–7 **no se recortan**: concentran la evaluación (reglas, idempotencia,
-pruebas).
+**Si el tiempo no alcanza**, se recorta desde el final: primero el paso 10 completo, y del paso 9 solo
+se conservan las métricas mínimas. Los pasos 5 a 7 **no se recortan**, porque concentran lo que más
+se evalúa: reglas, idempotencia y pruebas.

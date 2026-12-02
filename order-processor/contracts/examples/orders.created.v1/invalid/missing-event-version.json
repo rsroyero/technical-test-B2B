@@ -1,0 +1,8 @@
+{
+  "eventId": "01J8ZR0000000000000000NOVR",
+  "orderId": "ORD-MX-000207",
+  "market": "MX",
+  "currency": "MXN",
+  "clientId": "CLI-99821",
+  "items": [ { "productId": "PRD-001", "quantity": 1, "unitPrice": 35.5 } ]
+}

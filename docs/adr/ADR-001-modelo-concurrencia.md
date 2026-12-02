@@ -4,62 +4,78 @@
 - **Fecha:** 2026-12-02
 - **Alcance:** order-processor
 
+**Decisión en una línea:** código simple y secuencial, con las consultas de cada pedido en paralelo
+mediante *virtual threads* de Java 21. Se descarta la programación reactiva.
+
 ## Contexto
 
-order-processor consume `orders.created.v1`. Por cada pedido hace 1 llamada a clients-api y *N*
-llamadas a products-api (una por línea), aplica reglas puras de CPU, escribe un documento en MongoDB
-y publica en Kafka. El trabajo está dominado por **I/O**, no por CPU.
+Por cada pedido, order-processor:
+1. consulta un cliente en clients-api;
+2. consulta cada producto en products-api (una consulta por línea del pedido);
+3. aplica las reglas de negocio;
+4. guarda el resultado en MongoDB;
+5. publica el resultado en Kafka.
+
+Casi todo el tiempo se va **esperando respuestas** de otros sistemas; el cálculo en sí es mínimo.
+Por eso, lo que más importa es cómo se manejan esas esperas.
 
 Restricciones:
-- Las revisiones de un mismo pedido deben procesarse en orden (key = `orderId`).
-- El equipo debe poder razonar y depurar el código con facilidad (prueba de Tech Lead: coherencia y
-  mantenibilidad sobre sofisticación).
-- El tiempo total por mensaje debe quedar acotado y muy por debajo de `max.poll.interval.ms`.
+- **Orden:** las revisiones de un mismo pedido deben procesarse en el orden en que llegan.
+- **Claridad:** el equipo debe poder leer, depurar y explicar el código con facilidad. En esta
+  prueba se valora la coherencia por encima de la sofisticación.
+- **Tiempo acotado:** cada pedido debe terminar mucho antes del tiempo máximo que Kafka tolera
+  (`max.poll.interval.ms`, 5 minutos por defecto). Si se supera, Kafka asume que el proceso murió y
+  reasigna su trabajo.
 
 ## Alternativas consideradas
 
 | Alternativa | A favor | En contra |
 |---|---|---|
-| **A. Imperativo clásico con pool de hilos de plataforma** | Simple, conocido | El *fan-out* de N productos necesita un pool dimensionado a mano; hilos caros si N crece |
-| **B. Reactivo (WebFlux + Reactor Kafka)** | Máxima eficiencia de I/O, backpressure nativo | Curva de aprendizaje, *stack traces* difíciles, contexto (MDC) frágil, Reactor Kafka con soporte limitado. El throughput igual lo limita el orden por partición |
-| **C. Imperativo + virtual threads (Java 21)** | Código bloqueante legible, *fan-out* barato, MDC y depuración normales | Requiere evitar *pinning* (bloques `synchronized` largos con I/O); librerías deben ser compatibles |
-| **D. Procesamiento paralelo de records dentro de una partición** | Más throughput por partición | Rompe el orden por `orderId` y complica el commit de offsets |
+| **A. Código tradicional con un grupo fijo de hilos** | Simple y conocido | Para consultar N productos en paralelo hay que dimensionar el grupo de hilos a mano. Los hilos tradicionales consumen muchos recursos si N crece |
+| **B. Programación reactiva (WebFlux + Reactor Kafka)** | Máximo aprovechamiento de las esperas; control de presión nativo | Difícil de aprender y depurar. Los errores son difíciles de rastrear y el contexto de los logs se pierde con facilidad. Además, el rendimiento igual lo limita el orden por partición |
+| **C. Código tradicional + virtual threads (Java 21)** | Código secuencial y legible; consultas en paralelo casi sin costo; logs y depuración normales | Hay que evitar ciertos bloqueos (`synchronized` alrededor de llamadas de red), y las librerías deben ser compatibles |
+| **D. Procesar varios mensajes de una misma partición en paralelo** | Más rendimiento por partición | Rompe el orden de las revisiones de un pedido y complica confirmar qué mensajes se procesaron |
 
 ## Decisión
 
-**C. Imperativo + virtual threads**, con este modelo:
+**C. Código tradicional + virtual threads**, organizado en tres niveles:
 
-1. **Entre particiones:** paralelismo vía `ConcurrentKafkaListenerContainerFactory.concurrency`
-   (≤ número de particiones). Escalar horizontalmente = más instancias / particiones.
-2. **Dentro de una partición:** procesamiento **secuencial**, un record a la vez. Preserva el orden
-   por `orderId` y simplifica el commit (`AckMode.RECORD`).
-3. **Dentro de un record:** las consultas a clients-api y products-api se ejecutan **en paralelo**
-   sobre un `Executors.newVirtualThreadPerTaskExecutor()`. Hay un *deadline* por llamada (timeout
-   HTTP) y uno global por pedido. Si una falla definitivamente, se cancelan las demás.
-4. **Cliente HTTP:** `RestClient` (bloqueante) sobre `JdkClientHttpRequestFactory`, que es amigable con
-   virtual threads.
-5. La lógica de dominio no conoce hilos: recibe datos ya enriquecidos y es pura.
+| Nivel | Cómo se procesa | Por qué |
+|---|---|---|
+| **Entre particiones** | En paralelo: un hilo de consumo por partición asignada (`concurrency` del contenedor de Spring Kafka). Para crecer, se agregan instancias o particiones | Kafka ya reparte el trabajo; no hace falta inventar otro mecanismo |
+| **Dentro de una partición** | **De a un mensaje**, en orden | Respeta el orden de las revisiones de cada pedido y hace simple la confirmación de mensajes |
+| **Dentro de un pedido** | Las consultas al cliente y a los productos se hacen **en paralelo**, cada una en un virtual thread. Cada consulta tiene su tiempo límite, y el pedido completo tiene un tiempo máximo. Si una consulta falla de forma definitiva, se cancelan las demás | El pedido tarda lo que tarda la consulta más lenta, no la suma de todas |
+
+Detalles técnicos:
+- El cliente HTTP es `RestClient` (bloqueante) sobre `JdkClientHttpRequestFactory`, que funciona bien
+  con virtual threads.
+- La lógica de dominio no conoce hilos: recibe los datos ya consultados y solo aplica reglas.
 
 ## Consecuencias
 
-- ✅ Latencia de un pedido ≈ la llamada más lenta (no la suma).
-- ✅ Código lineal, fácil de leer en la defensa y de depurar en producción. El MDC se propaga
-  explícitamente al *fan-out*.
-- ✅ La idempotencia no depende del modelo de hilos: la garantiza MongoDB (ADR-002). Si una
-  re-asignación de particiones provoca que dos instancias procesen el mismo record, el resultado
-  sigue siendo correcto.
-- ⚠️ Un pedido lento bloquea su partición (efecto *head-of-line*). Está acotado por los timeouts y el
-  presupuesto por mensaje (~10 s peor caso).
-- ⚠️ Hay que vigilar *pinning*: no usar `synchronized` alrededor de I/O. Se puede detectar con
-  `-Djdk.tracePinnedThreads`.
-- ⚠️ El *fan-out* multiplica la presión sobre products-api: un pedido de 50 líneas genera 50 llamadas
-  simultáneas. Mitigación: límite de paralelismo por pedido (semáforo configurable).
+**Positivas**
+- El tiempo de un pedido equivale a la consulta más lenta, no a la suma de todas.
+- El código se lee de arriba hacia abajo, se explica con facilidad en la defensa y se depura en
+  producción sin herramientas especiales. El contexto de los logs (`orderId`, `eventId`) se pasa de
+  forma explícita a las consultas en paralelo.
+- La protección contra duplicados no depende del modelo de hilos, sino de la base de datos
+  (ADR-002). Si por una reasignación dos instancias procesan el mismo mensaje, el resultado sigue
+  siendo correcto.
+
+**Negativas, y cómo se controlan**
+- Un pedido lento detiene a los que vienen detrás en su partición. El efecto está acotado por los
+  tiempos límite: unos 10 segundos en el peor caso.
+- Un bloque `synchronized` alrededor de una llamada de red le quita a los virtual threads su ventaja.
+  Se evita por regla de código, y se puede detectar con `-Djdk.tracePinnedThreads`.
+- Un pedido con muchas líneas genera muchas consultas simultáneas a products-api; por ejemplo, 50
+  líneas son 50 consultas. Se controla con un límite configurable de consultas en paralelo por
+  pedido.
 
 ## Cuándo revisar esta decisión
 
-- Si los pedidos crecen a cientos de líneas → endpoint *batch* en products-api
-  (`POST /products:batchGet`) en lugar de *fan-out*.
-- Si el lag del consumidor crece con particiones ya al máximo de instancias → evaluar
-  procesamiento paralelo por *key* dentro de la partición (alternativa D con librería tipo
-  *parallel-consumer*).
-- Si se adopta una plataforma reactiva de extremo a extremo en la organización.
+- Si los pedidos llegan a tener cientos de líneas: conviene que products-api ofrezca una consulta de
+  varios productos a la vez, en lugar de una consulta por producto.
+- Si los mensajes se acumulan aun con el máximo de instancias y particiones: evaluar el
+  procesamiento en paralelo por pedido dentro de una partición (alternativa D), con una librería
+  especializada.
+- Si la organización adopta programación reactiva de punta a punta como estándar.

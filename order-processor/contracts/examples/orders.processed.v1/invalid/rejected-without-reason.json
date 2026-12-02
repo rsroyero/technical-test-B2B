@@ -1,0 +1,13 @@
+{
+  "eventId": "7564cfbc-1e1c-5108-be6f-bdcd2e7ae849",
+  "eventVersion": 1,
+  "occurredAt": "2026-09-18T16:05:03Z",
+  "sourceEventId": "01J8ZQ2B7T9V3K5M1N8P4R6S2W",
+  "orderId": "ORD-CO-000032",
+  "clientId": "CLI-20417",
+  "status": "REJECTED",
+  "market": "CO",
+  "currency": "COP",
+  "totals": null,
+  "reason": null
+}

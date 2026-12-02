@@ -4,65 +4,83 @@
 - **Fecha:** 2026-12-02
 - **Alcance:** order-processor
 
+**Decisión en una línea:** el evento de salida se guarda **dentro del mismo documento del pedido**,
+en la misma escritura que el resultado, y se publica después. Si la publicación falla, un proceso
+periódico la reintenta (patrón *outbox*).
+
 ## Contexto
 
-Por cada pedido procesado hay que (1) persistir el resultado en MongoDB y (2) publicar
-`orders.processed.v1`. No existe una transacción que abarque ambos sistemas. Hay que evitar:
+Por cada pedido procesado hay que hacer dos cosas:
+1. guardar el resultado en MongoDB;
+2. publicarlo en `orders.processed.v1` (Kafka).
 
-- pedido persistido sin evento de salida;
-- evento publicado sin pedido persistido;
+No existe una operación que actualice ambos sistemas a la vez: si el proceso se detiene entre una y
+otra, el sistema queda a medias. El enunciado pide evitar tres situaciones:
+
+- un pedido guardado sin su evento de salida;
+- un evento publicado sin el pedido guardado;
 - más de un efecto de negocio para el mismo pedido.
 
-Además, Kafka entrega *at-least-once* y el worker puede morir en cualquier punto.
+Además, Kafka puede entregar el mismo mensaje más de una vez, y el proceso puede detenerse en
+cualquier momento.
 
 ## Alternativas consideradas
 
 | Alternativa | A favor | En contra |
 |---|---|---|
-| **A. Persistir y luego publicar ("best effort")** | Trivial | Si el proceso muere entre ambos pasos, el pedido queda persistido sin evento de forma permanente |
-| **B. Publicar y luego persistir** | — | Evento sin pedido persistido. Peor que A |
-| **C. Transacción Kafka + "chained" transaction manager** | API conocida | No es atómica real. MongoDB y Kafka siguen confirmando por separado (*best-effort 1PC*) |
-| **D. Outbox en colección separada + transacción multi-documento de MongoDB** | Patrón clásico; conserva cada revisión | Requiere *replica set*, transacciones y dos colecciones. Más piezas operativas |
-| **E. Outbox embebido en el documento del pedido + relay** | Atomicidad con **una sola escritura de un documento** (garantía nativa de MongoDB). Sin transacciones | Solo guarda el *último* evento pendiente por pedido |
-| **F. CDC (Debezium / change streams) sobre la colección** | Desacopla publicación | Infraestructura adicional desproporcionada para el alcance |
+| **A. Guardar y después publicar, sin más** | Lo más simple | Si el proceso se detiene entre ambos pasos, el pedido queda guardado sin evento **para siempre** |
+| **B. Publicar y después guardar** | — | Puede quedar un evento publicado sin pedido guardado. Es peor que A |
+| **C. Transacción de Kafka encadenada con la de la base de datos** | Herramienta conocida de Spring | No es atómica de verdad: MongoDB y Kafka siguen confirmando por separado, y el problema de A persiste |
+| **D. Outbox en una colección separada, con transacción de MongoDB** | Patrón clásico; conserva cada revisión | Requiere configurar MongoDB en *replica set*, usar transacciones y mantener dos colecciones. Más piezas que operar |
+| **E. Outbox dentro del documento del pedido, con proceso de reenvío** | Atomicidad con **una sola escritura de un solo documento**, algo que MongoDB garantiza de forma nativa. No necesita transacciones | Solo guarda el **último** evento pendiente de cada pedido |
+| **F. Captura de cambios de la base de datos (Debezium o *change streams*)** | Separa por completo la publicación del procesamiento | Infraestructura desproporcionada para el alcance |
 
 ## Decisión
 
-**E. Outbox embebido + relay**, con publicación síncrona optimista:
+**E. Outbox dentro del documento del pedido**, con este funcionamiento:
 
-1. La escritura condicional atómica (ver propuesta §6.2) guarda **en el mismo documento** el
-   resultado y un subdocumento `outbox`:
-   `{ eventId, payload, status: PENDING, attempts, createdAt }`.
-2. Inmediatamente después se publica en `orders.processed.v1` (key = `orderId`), esperando el *ack*
-   del broker (`acks=all`, productor idempotente).
-3. Si el *ack* llega, se marca `outbox.status = PUBLISHED` con un filtro condicional
-   `{_id, "outbox.eventId": X}`, para no marcar un evento ya reemplazado.
-4. Si la publicación falla, el documento queda `PENDING`. Se hace *commit* del offset igualmente:
-   el resultado ya es durable.
-5. Un **relay** (`@Scheduled`, cada *N* s) publica los `PENDING` con antigüedad > umbral, usando un
-   índice parcial sobre `outbox.status`.
-6. El `eventId` de salida es **determinístico** (UUID basado en nombre a partir de `sourceEventId`).
-   Toda re-publicación del mismo resultado lleva el mismo `eventId`.
+1. **Guardar juntos.** La escritura condicional (propuesta, §6.2) guarda en el mismo documento el
+   resultado y el evento pendiente: `outbox = { eventId, payload, status: PENDING, attempts, createdAt }`.
+2. **Publicar enseguida.** Después de guardar, se publica en `orders.processed.v1` con clave
+   `orderId`, esperando la confirmación de Kafka (`acks=all`, productor idempotente).
+3. **Marcar como publicado.** Si Kafka confirma, se marca `outbox.status = PUBLISHED`. La marca solo
+   se aplica si el evento guardado sigue siendo el mismo (`{_id, "outbox.eventId": X}`); así no se
+   marca uno que una revisión más nueva ya reemplazó.
+4. **Si la publicación falla**, el evento queda `PENDING` y el mensaje de entrada se confirma igual,
+   porque el resultado ya está guardado de forma segura.
+5. **Reenvío periódico.** Un proceso programado (`@Scheduled`, cada *N* segundos) busca eventos
+   `PENDING` con más de cierta antigüedad y los publica. Usa un índice que contiene solo los
+   documentos pendientes, para que la búsqueda sea barata.
+6. **Identificador estable.** El `eventId` de salida se calcula siempre igual a partir del evento de
+   entrada (un UUID derivado de `sourceEventId`). Toda publicación repetida del mismo resultado lleva
+   el mismo identificador.
 
-**Semántica para consumidores:** *at-least-once* con `eventId` estable. Deben deduplicar por `eventId`.
+**Lo que deben saber los consumidores:** un resultado puede llegar más de una vez, siempre con el
+mismo `eventId`. Deben descartar los repetidos usando ese identificador.
 
 ## Consecuencias
 
-- ✅ Nunca hay evento sin pedido persistido: solo se publica lo que ya está confirmado en MongoDB.
-- ✅ Nunca queda un pedido sin evento de forma permanente: el `PENDING` es durable y el relay lo
-  drena. La ventana de inconsistencia está acotada por el intervalo del relay.
-- ✅ No requiere transacciones de MongoDB ni componentes adicionales.
-- ⚠️ Puede haber **duplicados** de salida (publicado, pero el proceso muere antes de marcar). Se
-  mitiga con el `eventId` estable.
-- ⚠️ Si llega la revisión *v2* antes de que el relay publique *v1*, el evento de *v1* se reemplaza y no
-  se emite. Los consumidores reciben el **estado vigente** del pedido, no cada revisión intermedia.
-- ⚠️ Con varias instancias, dos relays podrían publicar el mismo `PENDING`. Es inocuo por el `eventId`
-  estable. Si molestara, se agrega un *lease* (`outbox.lockedUntil`) tomado con `findAndModify`.
+**Positivas**
+- **Nunca hay un evento sin pedido guardado:** solo se publica lo que MongoDB ya confirmó.
+- **Nunca queda un pedido sin evento de forma permanente:** el evento pendiente queda guardado y el
+  reenvío periódico lo publica. La demora máxima es el intervalo de ese proceso.
+- No requiere transacciones de MongoDB ni componentes adicionales.
+
+**Negativas, y cómo se controlan**
+- **Puede haber publicaciones repetidas;** por ejemplo, si se publica y el proceso se detiene antes
+  de marcarlo. Se controla con el identificador estable: el consumidor descarta la repetida.
+- **Se puede perder una revisión intermedia.** Si la revisión *v2* llega antes de que se publique la
+  *v1*, el evento de *v1* se reemplaza y nunca se publica. Los consumidores reciben el **estado
+  vigente** del pedido, no cada revisión. Es aceptable porque el evento representa el estado del
+  pedido.
+- **Con varias instancias, dos procesos de reenvío podrían publicar el mismo evento pendiente.** No
+  causa daño, gracias al identificador estable. Si molestara, se agrega una reserva temporal del
+  documento (`outbox.lockedUntil`, tomada con `findAndModify`).
 
 ## Cuándo revisar esta decisión
 
-- Si el negocio exige que los consumidores vean **cada revisión** → alternativa D (colección outbox +
-  transacción).
-- Si el volumen de `PENDING` crece o el relay compite con la carga principal → alternativa F
-  (change streams / CDC).
-- Si la organización adopta un estándar de outbox compartido entre servicios.
+- Si el negocio necesita que los consumidores vean **cada revisión** del pedido: pasar a la
+  alternativa D (colección outbox separada con transacción).
+- Si los eventos pendientes se acumulan o el reenvío compite con el procesamiento normal: pasar a la
+  alternativa F (captura de cambios).
+- Si la organización adopta un estándar de outbox común a todos los servicios.

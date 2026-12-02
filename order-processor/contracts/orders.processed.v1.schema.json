@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.b2b-orders.local/events/orders.processed.v1.schema.json",
+  "title": "OrderProcessed v1",
+  "description": "Event published by order-processor on topic `orders.processed.v1` when an order reaches a business outcome (APPROVED or REJECTED). Message key: orderId. Delivery is at-least-once: consumers MUST deduplicate by eventId and SHOULD ignore an event whose eventVersion is lower than the last one applied for the same orderId. Consumers are tolerant readers: unknown properties are ignored.",
+  "type": "object",
+  "required": ["eventId", "eventVersion", "occurredAt", "sourceEventId", "orderId", "clientId", "status", "market", "currency", "totals", "reason"],
+  "properties": {
+    "eventId": {
+      "description": "Identifier of this output event. Deterministic (name-based UUID derived from sourceEventId): every re-publication of the same result carries the same eventId.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "eventVersion": {
+      "description": "Revision of the order that produced this result (copied from the input event). Same semantics as in orders.created.v1.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "occurredAt": {
+      "description": "When order-processor produced the result, ISO-8601 UTC.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "sourceEventId": {
+      "description": "eventId of the orders.created.v1 event that produced this result. Enables end-to-end traceability.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "orderId": { "$ref": "#/$defs/BusinessId" },
+    "clientId": { "$ref": "#/$defs/BusinessId" },
+    "status": {
+      "description": "Business outcome. TECHNICAL_FAILURE is not published on this topic (it goes to orders.processing.dlt).",
+      "type": "string",
+      "enum": ["APPROVED", "REJECTED"]
+    },
+    "market": { "type": "string", "enum": ["MX", "CO", "PE"] },
+    "currency": { "type": "string", "enum": ["MXN", "COP", "PEN"] },
+    "totals": {
+      "description": "Order totals. Present when APPROVED; null when REJECTED (a rejected order may lack the data needed to price it).",
+      "oneOf": [ { "$ref": "#/$defs/Totals" }, { "type": "null" } ]
+    },
+    "reason": {
+      "description": "Why the order was rejected. null when APPROVED.",
+      "oneOf": [ { "$ref": "#/$defs/RejectionReason" }, { "type": "null" } ]
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "APPROVED" } }, "required": ["status"] },
+      "then": {
+        "properties": {
+          "totals": { "$ref": "#/$defs/Totals" },
+          "reason": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "status": { "const": "REJECTED" } }, "required": ["status"] },
+      "then": {
+        "properties": {
+          "totals": { "type": "null" },
+          "reason": { "$ref": "#/$defs/RejectionReason" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "BusinessId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "Amount": {
+      "description": "Monetary amount in the order currency, rounded to 2 decimals with HALF_UP. Consumers must parse it as an exact decimal.",
+      "type": "number",
+      "minimum": 0
+    },
+    "Totals": {
+      "description": "Each total is the sum of the already-rounded line amounts.",
+      "type": "object",
+      "required": ["grossSubtotal", "discount", "netSubtotal", "tax", "grandTotal"],
+      "properties": {
+        "grossSubtotal": { "$ref": "#/$defs/Amount" },
+        "discount": { "$ref": "#/$defs/Amount" },
+        "netSubtotal": { "$ref": "#/$defs/Amount" },
+        "tax": { "$ref": "#/$defs/Amount" },
+        "grandTotal": { "$ref": "#/$defs/Amount" }
+      }
+    },
+    "RejectionReason": {
+      "description": "All rule violations found (not only the first one), so the distributor can fix the order in a single attempt.",
+      "type": "object",
+      "required": ["message", "violations"],
+      "properties": {
+        "message": {
+          "description": "Human-readable summary. Not meant to be parsed.",
+          "type": "string"
+        },
+        "violations": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/Violation" }
+        }
+      }
+    },
+    "Violation": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "description": "Machine-readable rule code. Known values: CLIENT_NOT_FOUND, CLIENT_BLOCKED, CLIENT_MARKET_MISMATCH, PRODUCT_NOT_FOUND, PRODUCT_DISCONTINUED. The list may grow without a new topic version: consumers must treat an unknown code as a generic rejection (the business outcome is carried by `status`, not by the code).",
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_]*$"
+        },
+        "productId": {
+          "description": "Present when the violation refers to a specific line.",
+          "$ref": "#/$defs/BusinessId"
+        },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}
