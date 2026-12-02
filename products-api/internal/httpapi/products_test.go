@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,7 +19,6 @@ import (
 
 var discardLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-// newServer wires the real catalog and seed data, like production, without fault injection.
 func newServer(health *httpapi.Health) http.Handler {
 	catalog := product.NewService(memory.NewSeeded())
 	return httpapi.WithObservability(httpapi.NewRouter(catalog, health, discardLogger), discardLogger)
@@ -57,13 +57,8 @@ func TestGetProduct_Found(t *testing.T) {
 		"status":      "ACTIVE",
 		"taxCategory": "STANDARD",
 	}
-	if len(got) != len(want) {
-		t.Errorf("body has fields %v, want exactly %v", got, want)
-	}
-	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("%s = %v, want %v", k, got[k], v)
-		}
+	if !maps.Equal(got, want) {
+		t.Errorf("body = %v, want exactly %v", got, want)
 	}
 }
 
@@ -73,7 +68,7 @@ func TestGetProduct_Errors(t *testing.T) {
 		target       string
 		wantStatus   int
 		wantCode     string
-		wantInvalid  []string // parameters listed in errors[]
+		wantInvalid  []string
 		wantInstance string
 	}{
 		{
@@ -112,26 +107,25 @@ func TestGetProduct_Errors(t *testing.T) {
 			if ct := rec.Header().Get("Content-Type"); ct != "application/problem+json" {
 				t.Errorf("Content-Type = %q, want application/problem+json", ct)
 			}
-			p := decode[httpapi.Problem](t, rec)
-			if p.Type != "about:blank" || p.Status != tc.wantStatus || p.Code != tc.wantCode || p.Title == "" {
-				t.Errorf("problem = %+v, want type about:blank, status %d, code %s and a title", p, tc.wantStatus, tc.wantCode)
+			problem := decode[httpapi.Problem](t, rec)
+			if problem.Type != "about:blank" || problem.Status != tc.wantStatus || problem.Code != tc.wantCode || problem.Title == "" {
+				t.Errorf("problem = %+v, want type about:blank, status %d, code %s and a title", problem, tc.wantStatus, tc.wantCode)
 			}
-			if tc.wantInstance != "" && p.Instance != tc.wantInstance {
-				t.Errorf("instance = %q, want %q", p.Instance, tc.wantInstance)
+			if tc.wantInstance != "" && problem.Instance != tc.wantInstance {
+				t.Errorf("instance = %q, want %q", problem.Instance, tc.wantInstance)
 			}
-			if len(p.Errors) != len(tc.wantInvalid) {
-				t.Fatalf("errors = %+v, want parameters %v", p.Errors, tc.wantInvalid)
+			if len(problem.Errors) != len(tc.wantInvalid) {
+				t.Fatalf("errors = %+v, want parameters %v", problem.Errors, tc.wantInvalid)
 			}
 			for i, param := range tc.wantInvalid {
-				if p.Errors[i].Parameter != param || p.Errors[i].Message == "" {
-					t.Errorf("errors[%d] = %+v, want parameter %q with a message", i, p.Errors[i], param)
+				if problem.Errors[i].Parameter != param || problem.Errors[i].Message == "" {
+					t.Errorf("errors[%d] = %+v, want parameter %q with a message", i, problem.Errors[i], param)
 				}
 			}
 		})
 	}
 }
 
-// failingFinder simulates an unexpected storage failure.
 type failingFinder struct{ err error }
 
 func (f failingFinder) Find(context.Context, string, string) (product.Product, error) {
@@ -150,8 +144,8 @@ func TestGetProduct_UnexpectedErrorDoesNotLeakDetails(t *testing.T) {
 	if body := rec.Body.String(); strings.Contains(body, secret) {
 		t.Errorf("response leaks internal details: %s", body)
 	}
-	if p := decode[httpapi.Problem](t, rec); p.Code != "INTERNAL_ERROR" {
-		t.Errorf("code = %q, want INTERNAL_ERROR", p.Code)
+	if problem := decode[httpapi.Problem](t, rec); problem.Code != "INTERNAL_ERROR" {
+		t.Errorf("code = %q, want INTERNAL_ERROR", problem.Code)
 	}
 }
 

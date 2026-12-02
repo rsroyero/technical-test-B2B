@@ -52,7 +52,6 @@ func TestFindInMarket_RespectsCancelledContext(t *testing.T) {
 	}
 }
 
-// The assignment requires at least 10 sample products spread across the three markets.
 func TestSeed_MeetsAssignmentRequirements(t *testing.T) {
 	validID := regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 	distinct := map[string]bool{}

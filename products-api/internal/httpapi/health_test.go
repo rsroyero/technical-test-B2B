@@ -16,7 +16,7 @@ func TestHealth(t *testing.T) {
 		t.Fatalf("before shutdown: status %d, want 200 UP", up.Code)
 	}
 
-	health.MarkDown() // what graceful shutdown does first
+	health.MarkDown()
 
 	down := get(t, server, "/health")
 	if down.Code != http.StatusServiceUnavailable || decode[map[string]string](t, down)["status"] != "DOWN" {

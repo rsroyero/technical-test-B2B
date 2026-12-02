@@ -10,7 +10,6 @@ import (
 	"products-api/internal/faults"
 )
 
-// okHandler stands for the real API: it answers 200 and records that it was reached.
 type okHandler struct{ reached bool }
 
 func (h *okHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {

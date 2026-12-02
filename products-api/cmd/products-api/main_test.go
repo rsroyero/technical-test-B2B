@@ -12,7 +12,6 @@ import (
 	"products-api/internal/httpapi"
 )
 
-// Graceful shutdown must let an in-flight request finish and turn /health DOWN.
 func TestShutdown_FinishesInFlightRequests(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	health := &httpapi.Health{}
@@ -70,7 +69,7 @@ func TestNewHandler_FaultInjectionOnlyWhenEnabled(t *testing.T) {
 		enabled    bool
 		wantStatus int
 	}{
-		{enabled: false, wantStatus: http.StatusNotFound}, // PRD-FAIL-503 is just an unknown product
+		{enabled: false, wantStatus: http.StatusNotFound},
 		{enabled: true, wantStatus: http.StatusServiceUnavailable},
 	} {
 		cfg := config{FaultInjection: tc.enabled, FaultSlowDelay: time.Second}

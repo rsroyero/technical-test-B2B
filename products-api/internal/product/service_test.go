@@ -10,7 +10,6 @@ import (
 	"products-api/internal/product"
 )
 
-// stubRepository returns a fixed answer and records whether it was called.
 type stubRepository struct {
 	product product.Product
 	err     error
@@ -55,7 +54,7 @@ func TestServiceFind_RejectsInvalidInputWithoutQueryingStorage(t *testing.T) {
 		name        string
 		productID   string
 		market      string
-		wantInvalid []string // fields reported as invalid, in order
+		wantInvalid []string
 	}{
 		{name: "missing market", productID: "PRD-001", market: "", wantInvalid: []string{product.FieldMarket}},
 		{name: "unsupported market", productID: "PRD-001", market: "AR", wantInvalid: []string{product.FieldMarket}},
@@ -77,7 +76,7 @@ func TestServiceFind_RejectsInvalidInputWithoutQueryingStorage(t *testing.T) {
 			if !errors.As(err, &invalid) {
 				t.Fatalf("got error %v, want *InvalidQueryError", err)
 			}
-			if got := fields(invalid.Violations); !slices.Equal(got, tc.wantInvalid) {
+			if got := violatedFields(invalid.Violations); !slices.Equal(got, tc.wantInvalid) {
 				t.Errorf("invalid fields = %v, want %v", got, tc.wantInvalid)
 			}
 			if repo.called {
@@ -112,10 +111,10 @@ func TestServiceFind_StopsWhenCallerCancelled(t *testing.T) {
 	}
 }
 
-func fields(vs []product.Violation) []string {
-	out := make([]string, len(vs))
-	for i, v := range vs {
-		out[i] = v.Field
+func violatedFields(violations []product.Violation) []string {
+	names := make([]string, len(violations))
+	for i, violation := range violations {
+		names[i] = violation.Field
 	}
-	return out
+	return names
 }

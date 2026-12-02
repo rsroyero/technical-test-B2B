@@ -34,6 +34,14 @@ La estructura sigue los seis puntos que pide el enunciado para este documento (p
 | **Implementación** | Cada servicio comprueba su parte del contrato con sus propias pruebas. La comparación automática queda como opcional |
 | **Por qué** | El enunciado pide *definir* cómo se validan los contratos en CI, y pone las pruebas de contrato automáticas entre las funcionalidades opcionales (§18). Una herramienta dedicada habría sumado una cuarta tecnología (Node.js) solo para esto. |
 
+### 1.4 Healthcheck de clients-api
+
+| | |
+|---|---|
+| **Contrato inicial** | `/health` responde `503 DOWN` cuando el servicio inicia un apagado controlado |
+| **Implementación** | clients-api no implementa apagado controlado, así que `/health` siempre responde `200 UP`. El contrato conserva `503` como reservado |
+| **Por qué** | El enunciado exige apagado controlado solo para products-api. En clients-api se decidió no agregarlo para mantener el servicio mínimo. Conservar `503` en el contrato permite agregarlo después sin un cambio incompatible |
+
 ---
 
 ## 2. Nueva evidencia o restricciones encontradas

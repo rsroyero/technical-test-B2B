@@ -1,7 +1,3 @@
-// Command products-api serves the product catalog per market over HTTP.
-//
-// This is the composition root: it reads configuration, wires the catalog, the storage and the
-// HTTP transport together, and owns the server lifecycle (start and graceful shutdown).
 package main
 
 import (
@@ -75,10 +71,6 @@ func newHandler(cfg config, health *httpapi.Health, logger *slog.Logger) http.Ha
 	return httpapi.WithObservability(handler, logger)
 }
 
-// shutdown stops the server gracefully:
-//  1. /health turns DOWN so no new traffic is routed here;
-//  2. after the drain delay, the server stops accepting connections;
-//  3. in-flight requests get up to ShutdownTimeout to finish.
 func shutdown(server *http.Server, health *httpapi.Health, cfg config, logger *slog.Logger) error {
 	logger.Info("shutdown started", "drainDelay", cfg.ShutdownDrainDelay.String(), "timeout", cfg.ShutdownTimeout.String())
 	health.MarkDown()
