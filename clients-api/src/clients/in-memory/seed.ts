@@ -1,0 +1,68 @@
+import type { Client } from '../client';
+
+export const SEED_CLIENTS: readonly Client[] = [
+  {
+    id: 'CLI-99821',
+    name: 'Distribuidora Central',
+    status: 'ACTIVE',
+    segment: 'WHOLESALE',
+    taxRegime: 'GENERAL',
+    market: 'MX',
+  },
+  {
+    id: 'CLI-10234',
+    name: 'Abarrotes La Esquina',
+    status: 'ACTIVE',
+    segment: 'RETAIL',
+    taxRegime: 'SIMPLIFIED',
+    market: 'MX',
+  },
+  {
+    id: 'CLI-10877',
+    name: 'Cooperativa Escolar del Norte',
+    status: 'ACTIVE',
+    segment: 'WHOLESALE',
+    taxRegime: 'EXEMPT',
+    market: 'MX',
+  },
+  {
+    id: 'CLI-20417',
+    name: 'Mayorista Andina',
+    status: 'BLOCKED',
+    segment: 'WHOLESALE',
+    taxRegime: 'GENERAL',
+    market: 'CO',
+  },
+  {
+    id: 'CLI-20501',
+    name: 'Tienda Barrio Sur',
+    status: 'ACTIVE',
+    segment: 'RETAIL',
+    taxRegime: 'GENERAL',
+    market: 'CO',
+  },
+  {
+    id: 'CLI-30112',
+    name: 'Comercializadora del Pacífico',
+    status: 'ACTIVE',
+    segment: 'WHOLESALE',
+    taxRegime: 'GENERAL',
+    market: 'PE',
+  },
+  {
+    id: 'CLI-30245',
+    name: 'Bodega San Martín',
+    status: 'ACTIVE',
+    segment: 'RETAIL',
+    taxRegime: 'SIMPLIFIED',
+    market: 'PE',
+  },
+  {
+    id: 'CLI-30390',
+    name: 'Minimarket Los Olivos',
+    status: 'BLOCKED',
+    segment: 'RETAIL',
+    taxRegime: 'EXEMPT',
+    market: 'PE',
+  },
+];

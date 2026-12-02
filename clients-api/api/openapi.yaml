@@ -76,7 +76,9 @@ paths:
       tags: [operations]
       operationId: health
       summary: Health check
-      description: Returns 200 while the service accepts traffic and 503 once graceful shutdown has started.
+      description: |
+        Returns 200 while the service accepts traffic. 503 is reserved for a service that cannot
+        serve traffic; the current version has no such state and does not emit it.
       responses:
         '200':
           description: Service is up.

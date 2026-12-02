@@ -1,0 +1,9 @@
+node_modules
+dist
+coverage
+test
+api
+**/*.spec.ts
+*.md
+Dockerfile
+.dockerignore
