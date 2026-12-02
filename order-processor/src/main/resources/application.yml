@@ -1,0 +1,65 @@
+spring:
+  application:
+    name: order-processor
+  main:
+    banner-mode: off
+  data:
+    mongodb:
+      uri: ${MONGODB_URI:mongodb://localhost:27017/orders?serverSelectionTimeoutMS=5000&connectTimeoutMS=2000&socketTimeoutMS=5000}
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: order-processor
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.ByteArrayDeserializer
+      properties:
+        # Worst case per order is about 10 s: 20 records stay well below max.poll.interval.ms (5 min).
+        max.poll.records: 20
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.ByteArraySerializer
+      acks: all
+      properties:
+        enable.idempotence: true
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 10000
+    listener:
+      ack-mode: record
+      concurrency: ${LISTENER_CONCURRENCY:3}
+
+logging:
+  structured:
+    format:
+      console: ${LOG_FORMAT:ecs}
+
+orders:
+  topics:
+    input: orders.created.v1
+    processed: orders.processed.v1
+    dead-letter: orders.processing.dlt
+    partitions: 3
+    replicas: 1
+  clients-api:
+    base-url: ${CLIENTS_API_URL:http://localhost:8082}
+  products-api:
+    base-url: ${PRODUCTS_API_URL:http://localhost:8081}
+  http:
+    connect-timeout: 500ms
+    read-timeout: 2s
+    max-attempts: 3
+    initial-backoff: 200ms
+    max-retry-after: 2s
+  lookup:
+    deadline: 10s
+    max-concurrent: 8
+  outbox:
+    relay-interval: 5s
+    min-age: 10s
+    batch-size: 100
+    publish-timeout: 10s
+  persistence:
+    max-retries: 4
+    initial-backoff: 500ms
+    max-backoff: 4s

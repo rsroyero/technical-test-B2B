@@ -7,8 +7,8 @@ la plataforma.
 - **Contratos que publica y consume:** [`contracts/`](contracts/README.md)
 - **Diseño completo:** [`docs/architecture-proposal.md`](../docs/architecture-proposal.md)
 
-> **Estado actual:** está implementado el **dominio**, es decir, las reglas de negocio. La conexión con
-> Kafka, MongoDB y las APIs (paso 7) y la ejecución local (paso 9) se agregan en los pasos siguientes.
+> **Estado actual:** están implementados el dominio, el caso de uso y los adaptadores de Kafka, MongoDB y
+> HTTP. Faltan las pruebas de integración con contenedores (paso 8) y el `docker-compose` (paso 9).
 
 ## Cómo probarlo
 
@@ -31,7 +31,12 @@ build**.
 | Redondeo HALF_UP en cada importe y totales como suma de líneas ya redondeadas | `MoneyTest`, `OrderPricerTest.Rounding` |
 | Reglas de elegibilidad y reporte de todos los motivos | `EligibilityPolicyTest`, `OrderEvaluatorTest` |
 | Validaciones del pedido de entrada y casos límite | `OrderValidatorTest` |
-| Que el dominio no dependa de ninguna tecnología | `DomainIsolationTest` (ArchUnit) |
+| Que el dominio no dependa de ninguna tecnología, y la aplicación solo del dominio | `LayerDependenciesTest` (ArchUnit) |
+| Caso de uso: aprobado, rechazado, fallo técnico, duplicado, revisión antigua, conflicto, carrera entre instancias y outbox | `ProcessOrderUseCaseTest` |
+| Consultas en paralelo, límite de concurrencia, tiempo máximo por pedido y cancelación ante el primer fallo | `CatalogLoaderTest` |
+| Llamadas HTTP: reintentos ante `5xx`, `429` con `Retry-After`, tiempos límite, `404` de negocio frente a otros `404`, respuestas que no cumplen el contrato | `CatalogHttpClientsTest` (WireMock) |
+| El pedido de ejemplo del contrato produce **exactamente** el evento de ejemplo del contrato de salida; todos los ejemplos inválidos se rechazan | `OrderMessageJsonTest` |
+| Encabezados de la DLT por categoría de error | `DeadLetterHeadersTest` |
 
 ## Cómo está organizado el dominio
 
@@ -47,7 +52,7 @@ com.b2b.orders.domain
 ```
 
 **Regla:** el dominio solo usa Java. No conoce Spring, Kafka, MongoDB, HTTP ni Jackson. La prueba
-`DomainIsolationTest` **hace fallar el build** si alguna clase del dominio importa otra cosa.
+`LayerDependenciesTest` **hace fallar el build** si alguna clase del dominio importa otra cosa.
 
 ### Cómo se decide un pedido
 
@@ -98,3 +103,54 @@ Las consultas a las APIs no son parte del dominio. Si alguna falla técnicamente
 | Impuesto por mercado y categoría; 0 % si el cliente es `EXEMPT` | `TaxPolicy` |
 | 3 % de descuento para `WHOLESALE` en líneas de 20 unidades o más | `DiscountPolicy` |
 | Orden de cálculo, redondeo HALF_UP por importe, totales como suma de líneas | `OrderPricer`, `Money`, `Totals` |
+
+## Cómo se procesa un pedido de punta a punta
+
+```
+com.b2b.orders
+├── domain           Reglas de negocio (sección anterior)
+├── application      ProcessOrderUseCase, CatalogLoader, OutboxDelivery, OutboxRelay y los puertos
+│   └── port         ClientCatalog, ProductCatalog, OrderRepository, ProcessedOrderPublisher
+└── infrastructure
+    ├── kafka        Receptor, lectura y escritura de JSON, publicador, encabezados de la DLT, reenvío del outbox
+    ├── http         Clientes de clients-api y products-api, con reintentos
+    ├── mongo        Escritura condicional y formato del documento
+    └── config       Configuración de Spring, Kafka y propiedades
+```
+
+1. `OrderCreatedListener` recibe el mensaje y lo lee con `OrderMessageJson`. Si no es JSON válido →
+   DLT `DESERIALIZATION`.
+2. `ProcessOrderUseCase` valida el pedido (DLT `VALIDATION`) y hace la **verificación previa** en
+   MongoDB: duplicado, revisión antigua o conflicto. Solo ahorra trabajo; no es la garantía.
+3. `CatalogLoader` consulta el cliente y los productos **en paralelo**, con virtual threads (ADR-001).
+4. El dominio decide. Si una consulta falló técnicamente, el pedido queda en `TECHNICAL_FAILURE`.
+5. `MongoOrderRepository.saveIfNewer` guarda el resultado y el evento pendiente en **una sola
+   escritura condicional** (propuesta §6.2). **Esta es la garantía** contra duplicados y desorden.
+6. `OutboxDelivery` publica el evento y lo marca como publicado. Si Kafka falla, el evento queda
+   pendiente y `OutboxRelay` lo reintenta cada pocos segundos (ADR-002).
+7. Si el resultado debe ir a la DLT, el receptor lanza `DeadLetterException`. El manejador de errores
+   de Kafka es el único que escribe en la DLT: conserva el mensaje original y agrega el diagnóstico
+   en encabezados.
+
+### Cómo se clasifica cada error
+
+| Situación | Reintentos | Resultado |
+|---|---|---|
+| clients-api o products-api responden `429` o `5xx`, o no responden a tiempo | 3 intentos, con esperas crecientes y aleatorias. `Retry-After` se respeta hasta 2 s | `TECHNICAL_FAILURE` y DLT `EXTERNAL_TRANSIENT` |
+| Responden `400` u otro `4xx`, un `404` sin el código de negocio o una respuesta que no cumple su contrato | Ninguno | `TECHNICAL_FAILURE` y DLT `EXTERNAL_PERMANENT` |
+| `404` con `CLIENT_NOT_FOUND` o `PRODUCT_NOT_FOUND` | Ninguno | `REJECTED` (S5) |
+| MongoDB no responde | 5 intentos con esperas crecientes, **sin avanzar** al siguiente mensaje de la partición | DLT `PERSISTENCE` |
+| Kafka no confirma el evento de salida | Lo reintenta el reenvío periódico del outbox | El pedido ya está guardado; el evento queda pendiente |
+
+### Configuración
+
+Todo se configura en `src/main/resources/application.yml`. Las variables de entorno principales:
+
+| Variable | Valor por defecto |
+|---|---|
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` |
+| `MONGODB_URI` | `mongodb://localhost:27017/orders` (con tiempos límite cortos) |
+| `CLIENTS_API_URL` | `http://localhost:8082` |
+| `PRODUCTS_API_URL` | `http://localhost:8081` |
+| `LISTENER_CONCURRENCY` | `3` (un hilo de consumo por partición) |
+| `LOG_FORMAT` | `ecs` (logs JSON con `orderId` y `eventId` en cada línea) |

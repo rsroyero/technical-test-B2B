@@ -54,6 +54,7 @@ diagnóstico:
 | `EXTERNAL_PERMANENT` | La consulta de clientes o productos devolvió un error que no se resuelve reintentando, o una respuesta que no cumple su contrato. El pedido quedó en fallo técnico | Sí, después de corregir la causa |
 | `VERSION_CONFLICT` | Llegaron dos pedidos distintos con el mismo número de pedido y la misma revisión. Se conservó el primero | No. Es un error de quien envió el pedido y hay que investigarlo |
 | `PERSISTENCE` | No se pudo guardar en la base de datos después de varios intentos | **Sí** |
+| `UNEXPECTED` | Un error no previsto (por ejemplo, un defecto del propio servicio) que persistió después de varios intentos | Sí, después de corregir la causa |
 
 ## Lo que nunca se registra
 

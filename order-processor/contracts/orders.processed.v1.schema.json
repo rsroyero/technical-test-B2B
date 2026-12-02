@@ -7,7 +7,7 @@
   "required": ["eventId", "eventVersion", "occurredAt", "sourceEventId", "orderId", "clientId", "status", "market", "currency", "totals", "reason"],
   "properties": {
     "eventId": {
-      "description": "Identifier of this output event. Deterministic (name-based UUID derived from sourceEventId): every re-publication of the same result carries the same eventId.",
+      "description": "Identifier of this output event. Deterministic: UUID version 5 of sourceEventId, in the namespace that is the UUID version 5 of this schema $id under the URL namespace (35f93739-808d-5585-a568-ef3a706b5cdc). Every re-publication of the same result carries the same eventId.",
       "type": "string",
       "format": "uuid"
     },
