@@ -14,6 +14,8 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.NestedExceptionUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -23,6 +25,8 @@ import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 
 public final class HttpLookup {
+
+    private static final Logger log = LoggerFactory.getLogger(HttpLookup.class);
 
     public record RetryPolicy(int maxAttempts, Duration initialBackoff, Duration maxRetryAfter) {
     }
@@ -80,7 +84,10 @@ public final class HttpLookup {
                         throw unavailable(transientFailure(
                                 retryable.cause() + " (" + attempt + " attempts)", attempt));
                     }
-                    pause(waitBeforeRetry(attempt, retryable.retryAfter()), attempt);
+                    Duration wait = waitBeforeRetry(attempt, retryable.retryAfter());
+                    log.warn("{}; retrying in {} ms (attempt {} of {})", retryable.cause(), wait.toMillis(), attempt,
+                            retryPolicy.maxAttempts());
+                    pause(wait, attempt);
                 }
             }
         }

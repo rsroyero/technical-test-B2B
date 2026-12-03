@@ -8,7 +8,7 @@ la plataforma.
 - **Diseño completo:** [`docs/architecture-proposal.md`](../docs/architecture-proposal.md)
 
 > **Estado actual:** están implementados el dominio, el caso de uso y los adaptadores de Kafka, MongoDB y
-> HTTP. Faltan las pruebas de integración con contenedores (paso 8) y el `docker-compose` (paso 9).
+> HTTP. Se ejecuta con el resto de la plataforma desde el [`docker-compose.yml`](../README.md) de la raíz.
 
 ## Cómo probarlo
 
@@ -33,6 +33,7 @@ build**.
 | Validaciones del pedido de entrada y casos límite | `OrderValidatorTest` |
 | Que el dominio no dependa de ninguna tecnología, y la aplicación solo del dominio | `LayerDependenciesTest` (ArchUnit) |
 | Caso de uso: aprobado, rechazado, fallo técnico, duplicado, revisión antigua, conflicto, carrera entre instancias y outbox | `ProcessOrderUseCaseTest` |
+| Varias instancias procesando el mismo pedido contra **MongoDB real**: el mismo evento produce un solo efecto, revisiones simultáneas conservan la más nueva, una revisión antigua se ignora. Necesita Docker; sin él se salta | `ConcurrentProcessingTest` (Testcontainers) |
 | Consultas en paralelo, límite de concurrencia, tiempo máximo por pedido y cancelación ante el primer fallo | `CatalogLoaderTest` |
 | Llamadas HTTP: reintentos ante `5xx`, `429` con `Retry-After`, tiempos límite, `404` de negocio frente a otros `404`, respuestas que no cumplen el contrato | `CatalogHttpClientsTest` (WireMock) |
 | El pedido de ejemplo del contrato produce **exactamente** el evento de ejemplo del contrato de salida; todos los ejemplos inválidos se rechazan | `OrderMessageJsonTest` |

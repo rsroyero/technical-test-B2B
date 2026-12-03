@@ -19,6 +19,8 @@ import java.util.Optional;
 
 public final class ProcessOrderUseCase {
 
+    private static final int MAX_SAVE_ATTEMPTS = 3;
+
     private final OrderValidator validator;
     private final CatalogLoader catalogLoader;
     private final OrderEvaluator evaluator;
@@ -56,11 +58,26 @@ public final class ProcessOrderUseCase {
         Optional<OrderProcessedEvent> event = Optional.ofNullable(processed.decision())
                 .map(decision -> OrderProcessedEvent.of(order, decision, processed.processedAt()));
 
-        if (repository.saveIfNewer(processed, event) instanceof SaveResult.NotApplied(StoredOrder current)) {
+        if (save(processed, event) instanceof SaveResult.NotApplied(StoredOrder current)) {
             return alreadyProcessed(order, RevisionCheck.of(order, current), current);
         }
         event.ifPresent(delivery::deliver);
         return outcomeOf(processed);
+    }
+
+    // Two revisions creating the same order at once: the older one may insert first, and the newer one then
+    // collides with it although it should replace it. Once the document exists the conditional update applies.
+    private SaveResult save(ProcessedOrder processed, Optional<OrderProcessedEvent> event) {
+        SaveResult result = repository.saveIfNewer(processed, event);
+        for (int attempt = 1; attempt < MAX_SAVE_ATTEMPTS && stillNewer(processed.order(), result); attempt++) {
+            result = repository.saveIfNewer(processed, event);
+        }
+        return result;
+    }
+
+    private static boolean stillNewer(Order order, SaveResult result) {
+        return result instanceof SaveResult.NotApplied(StoredOrder current)
+                && RevisionCheck.of(order, current).needsProcessing();
     }
 
     private ProcessedOrder decide(Order order) {

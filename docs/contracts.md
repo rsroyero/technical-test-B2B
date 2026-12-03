@@ -111,8 +111,8 @@ Regla que no tiene excepciones: **nunca se cambia el significado de un dato exis
 
 ## 6. Cómo se validan los contratos en CI
 
-Cada servicio comprueba **su parte** del contrato con sus propias pruebas, que se ejecutan en cada
-cambio (*pull request*):
+Cada servicio comprueba **su parte** del contrato con sus propias pruebas. La propuesta es ejecutarlas en
+cada cambio (*pull request*):
 
 | Servicio | Qué comprueba |
 |---|---|
@@ -120,8 +120,12 @@ cambio (*pull request*):
 | clients-api | Lo mismo para la consulta de clientes |
 | order-processor | Que acepta los pedidos válidos y rechaza los inválidos de los ejemplos; que el resultado que publica cumple su contrato; y que sabe manejar cada respuesta de las APIs |
 
-Además, cualquier cambio a un archivo de contrato requiere la aprobación del equipo consumidor
-(configurado en GitHub con `CODEOWNERS`).
+Además, cualquier cambio a un archivo de contrato requeriría la aprobación del equipo consumidor, que
+se configura en GitHub con `CODEOWNERS`.
+
+**Estado actual:** el repositorio todavía no tiene CI ni `CODEOWNERS`. Las mismas pruebas se ejecutan
+en local con un solo comando (`verify-all`, ver el README). El plan de CI está en
+[technical-leadership.md §5](technical-leadership.md#5-controles-mínimos-de-ci).
 
 **No incluido (opcional según §18 del enunciado):** pruebas automáticas que comparen el contrato
 nuevo con el anterior para detectar cambios incompatibles. Queda como siguiente paso.

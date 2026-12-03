@@ -1,0 +1,1 @@
+ORD-MX-000147|{"eventId":"01J8ZS0000CORRECTION000001","eventVersion":2,"occurredAt":"2026-09-18T17:00:00Z","orderId":"ORD-MX-000147","market":"MX","currency":"MXN","clientId":"CLI-99821","channel":"C1","items":[{"productId":"PRD-001","quantity":30,"unitPrice":35.5}]}

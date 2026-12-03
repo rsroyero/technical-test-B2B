@@ -74,6 +74,14 @@ La estructura sigue los seis puntos que pide el enunciado para este documento (p
 | **Implementación** | En la capa de aplicación |
 | **Por qué** | El fallo técnico no es una regla de negocio: lo decide la aplicación cuando falla una consulta. El dominio solo conoce aprobado y rechazado (`OrderDecision`) |
 
+### 1.9 Dos revisiones que crean el mismo pedido a la vez
+
+| | |
+|---|---|
+| **Propuesta (ADR-002)** | Si la escritura condicional choca con la clave del documento ("clave duplicada"), ya hay guardada una revisión igual o más nueva, y el mensaje no tiene efecto |
+| **Evidencia** | La prueba de concurrencia contra MongoDB real (`ConcurrentProcessingTest`) mostró un caso que no se cumple. Cuando el pedido todavía no existe y llegan dos revisiones juntas, puede crearlo primero la **más vieja**. La más nueva choca con ella y terminaba en la DLT como `UNEXPECTED`. Fallaba de forma reproducible; las pruebas en memoria no podían mostrarlo |
+| **Implementación** | Si la escritura no se aplica pero lo guardado es más viejo, se intenta de nuevo, hasta 3 veces. Con el documento ya creado, la escritura condicional funciona normalmente |
+
 ---
 
 ## 2. Nueva evidencia o restricciones encontradas
@@ -109,12 +117,37 @@ en [contracts.md §2](contracts.md#2-qué-viene-del-enunciado-y-qué-decidimos))
 
 ## 4. Funcionalidades no terminadas
 
-_(se completa al cerrar la implementación)_
+| Funcionalidad | Estado | Qué hay en su lugar |
+|---|---|---|
+| Métricas reales (Actuator y Micrometer) | No implementadas; opcionales según §18 | Una propuesta concreta, con alertas, en [observability.md §2](observability.md#2-métricas-propuesta). Los logs registran cada transición con su duración |
+| CI y `CODEOWNERS` | No configurados | Las mismas comprobaciones se ejecutan en local con `verify-all`. El plan está en [technical-leadership.md §5](technical-leadership.md#5-controles-mínimos-de-ci) |
+| Herramienta para reprocesar la DLT | No existe | Se republica a mano el mensaje original en `orders.created.v1`. Al tener el mismo `eventId`, un pedido en `TECHNICAL_FAILURE` se procesa de nuevo; uno ya resuelto se ignora como duplicado |
+| Pruebas automáticas con Kafka real | No existen | Las cubre la prueba de humo (`smoke-test`): DLT, encabezados, outbox y caída de MongoDB. Las pruebas automáticas con contenedores cubren MongoDB |
+| Otras opcionales de §18 (caché de productos, *schema registry*, prueba de carga, *backpressure*) | No implementadas | — |
+| Extensión Flutter y `GET /orders/{orderId}` | Fuera de alcance por decisión | — |
 
 ## 5. Riesgos residuales
 
-_(se completa al cerrar la implementación)_
+| Riesgo | Cuándo ocurre | Por qué se acepta |
+|---|---|---|
+| **Un mismo evento puede publicarse más de una vez** | El reenvío del outbox o un duplicado publican un evento que otra instancia ya estaba publicando | Siempre lleva el **mismo** `eventId`, y el contrato pide a los consumidores descartar repetidos. Es el costo de no perder eventos |
+| **Una revisión vieja puede publicarse después de una nueva** | Dos instancias guardan *v1* y *v2* casi a la vez y la de *v1* tarda más en publicar | MongoDB siempre queda con *v2*. El contrato ya pide a los consumidores ignorar un `eventVersion` menor al último que procesaron |
+| **Una revisión intermedia puede no publicarse nunca** | *v1* queda pendiente y *v2* la reemplaza antes de publicarse | Es la consecuencia aceptada en ADR-002: los consumidores reciben siempre el último resultado de negocio |
+| **Una caída larga de una API llena la DLT** | products-api o clients-api caídas por mucho tiempo | Cada pedido termina en `EXTERNAL_TRANSIENT` y se reprocesa a mano. Un *circuit breaker* y el reproceso automático lo reducirían |
+| **La carrera al crear un pedido podría agotar los 3 intentos** | Muchas revisiones del mismo pedido nuevo a la vez (§1.9) | Muy improbable. Si ocurre, el pedido va a la DLT como `UNEXPECTED` y se puede reprocesar |
+| **El historial guarda solo 20 revisiones** | Un pedido corregido más de 20 veces | Evita que el documento crezca sin límite; el detalle completo está en los logs |
 
 ## 6. Siguiente cambio con más tiempo
 
-_(se completa al cerrar la implementación)_
+**Implementar las métricas y alertas** de [observability.md §2](observability.md#2-métricas-propuesta).
+
+Es lo primero porque la mayoría de los riesgos residuales hoy **no se ven** hasta que alguien los
+reporta. Por ejemplo, un outbox con eventos pendientes o una DLT que crece solo aparecen si alguien
+revisa los logs. Con las métricas, cada riesgo de la tabla anterior tiene una alerta que lo detecta.
+Además, es un cambio acotado: casi todo se mide en el punto de `OrderCreatedListener` donde ya se
+clasifica el resultado.
+
+Después, en este orden:
+1. CI con las comprobaciones de `verify-all`.
+2. Reprocesamiento de la DLT con un comando, en lugar de a mano.
+3. *Circuit breaker* hacia las APIs.

@@ -1,0 +1,1 @@
+ORD-MX-000150|{"eventId":"01J8ZR0000TECHFAILURE00001","eventVersion":1,"occurredAt":"2026-09-18T16:30:00Z","orderId":"ORD-MX-000150","market":"MX","currency":"MXN","clientId":"CLI-99821","channel":"C1","items":[{"productId":"PRD-FAIL-503","quantity":1,"unitPrice":10}]}

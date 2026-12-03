@@ -1,0 +1,1 @@
+ORD-CO-000032|{"eventId":"01J8ZQ2B7T9V3K5M1N8P4R6S2W","eventVersion":1,"occurredAt":"2026-09-18T16:05:00Z","orderId":"ORD-CO-000032","market":"CO","currency":"COP","clientId":"CLI-20417","channel":"C2","items":[{"productId":"PRD-101","quantity":30,"unitPrice":12000},{"productId":"PRD-104","quantity":5,"unitPrice":4500}]}

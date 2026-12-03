@@ -28,6 +28,7 @@ public final class OutboxDelivery {
             return false;
         }
         repository.markPublished(event.orderId(), event.eventId());
+        log.info("Event {} of order {} published", event.eventId(), event.orderId());
         return true;
     }
 }

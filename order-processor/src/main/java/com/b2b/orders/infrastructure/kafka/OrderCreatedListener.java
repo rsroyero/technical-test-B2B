@@ -23,14 +23,16 @@ public class OrderCreatedListener {
 
     @KafkaListener(topics = "${orders.topics.input}")
     public void onOrderCreated(ConsumerRecord<String, byte[]> record) {
+        long start = System.nanoTime();
         try {
             OrderSubmission submission = json.readOrderCreated(record.value());
             putLogContext("orderId", submission.orderId());
             putLogContext("eventId", submission.eventId());
+            log.info("Order received (partition {}, offset {})", record.partition(), record.offset());
 
             ProcessingOutcome outcome = useCase.process(submission);
             switch (outcome) {
-                case ProcessingOutcome.Processed processed -> log.info("Order processed: {}", processed.status());
+                case ProcessingOutcome.Processed processed -> log.info("Order processed: {} in {} ms", processed.status(), elapsedMillis(start));
                 case ProcessingOutcome.Duplicate duplicate -> log.info("Duplicate event ignored");
                 case ProcessingOutcome.Stale stale ->
                         log.info("Stale revision ignored; revision {} is already stored", stale.currentVersion());
@@ -43,6 +45,10 @@ public class OrderCreatedListener {
             MDC.remove("orderId");
             MDC.remove("eventId");
         }
+    }
+
+    private static long elapsedMillis(long start) {
+        return (System.nanoTime() - start) / 1_000_000;
     }
 
     private static void putLogContext(String key, String value) {
