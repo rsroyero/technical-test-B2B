@@ -42,17 +42,19 @@ class CatalogHttpClientsTest {
     private static final HttpLookup.RetryPolicy FAST_RETRIES =
             new HttpLookup.RetryPolicy(3, Duration.ofMillis(10), Duration.ofMillis(100));
 
-    private static HttpLookup lookup(String service) {
-        return HttpLookup.create(service, Duration.ofMillis(300), Duration.ofMillis(300), FAST_RETRIES,
-                new ObjectMapper());
+    private static final Duration READ_TIMEOUT = Duration.ofSeconds(2);
+
+    private static HttpLookup lookup(String service, Duration readTimeout) {
+        return HttpLookup.create(service, Duration.ofMillis(300), readTimeout, FAST_RETRIES, new ObjectMapper());
     }
 
-    private static ClientsApiClient clients(URI baseUrl) {
-        return new ClientsApiClient(baseUrl, lookup("clients-api"));
+    private static ClientsApiClient clients(URI baseUrl, Duration readTimeout) {
+        return new ClientsApiClient(baseUrl, lookup("clients-api", readTimeout));
     }
 
-    private final ClientsApiClient clients = clients(URI.create(api.baseUrl()));
-    private final ProductsApiClient products = new ProductsApiClient(URI.create(api.baseUrl()), lookup("products-api"));
+    private final ClientsApiClient clients = clients(URI.create(api.baseUrl()), READ_TIMEOUT);
+    private final ProductsApiClient products =
+            new ProductsApiClient(URI.create(api.baseUrl()), lookup("products-api", READ_TIMEOUT));
 
     private static ResponseDefinitionBuilder problem(int status, String code) {
         return aResponse().withStatus(status)
@@ -156,8 +158,9 @@ class CatalogHttpClientsTest {
         @Test
         void slowResponsesTimeOutAndAreRetried() {
             api.stubFor(get(CLIENT_PATH).willReturn(okJson(CLIENT_JSON).withFixedDelay(1000)));
+            ClientsApiClient impatient = clients(URI.create(api.baseUrl()), Duration.ofMillis(300));
 
-            assertFailure(() -> clients.find("CLI-99821"), CatalogFailure.Kind.TRANSIENT,
+            assertFailure(() -> impatient.find("CLI-99821"), CatalogFailure.Kind.TRANSIENT,
                     "clients-api did not respond", 3);
         }
 
@@ -168,7 +171,7 @@ class CatalogHttpClientsTest {
                 closedPort = socket.getLocalPort();
             }
 
-            assertFailure(() -> clients(URI.create("http://localhost:" + closedPort)).find("CLI-99821"),
+            assertFailure(() -> clients(URI.create("http://localhost:" + closedPort), READ_TIMEOUT).find("CLI-99821"),
                     CatalogFailure.Kind.TRANSIENT, "clients-api did not respond", 3);
         }
     }
