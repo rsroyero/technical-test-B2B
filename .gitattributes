@@ -1,0 +1,5 @@
+# LF on every platform: gofmt, Prettier and the shell scripts copied into the images require it.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.pdf binary
+*.jar binary

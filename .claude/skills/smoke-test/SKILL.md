@@ -56,7 +56,9 @@ Muestra la tabla de comprobaciones. Si alguna falla:
 
 Si falla "Environment", el problema es del entorno (Docker, puertos, Java), no del código.
 
-## Mantenimiento
+## Relación con `docker-compose.yml`
 
-Cuando exista el `docker-compose.yml` del paso 9, conviene que el script levante el entorno con él.
-Así la prueba de humo valida también la configuración que usará el evaluador.
+El script levanta sus propios contenedores, no los del `docker-compose.yml`: necesita controlarlos uno
+por uno (por ejemplo, detener MongoDB a mitad de la prueba). Usan los mismos puertos, así que hay que
+detener el `docker compose` antes de ejecutarlo. Si se cambia la configuración del compose, conviene
+reflejarla también en `CONTAINERS` dentro del script.

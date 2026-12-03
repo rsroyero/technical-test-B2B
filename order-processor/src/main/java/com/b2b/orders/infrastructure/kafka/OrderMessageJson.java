@@ -1,4 +1,5 @@
 package com.b2b.orders.infrastructure.kafka;
+
 import com.b2b.orders.application.ErrorCategory;
 import com.b2b.orders.application.OrderProcessedEvent;
 import com.b2b.orders.domain.model.RejectionReason;
@@ -23,7 +24,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
-
 
 public final class OrderMessageJson {
 

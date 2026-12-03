@@ -42,7 +42,7 @@ mensaje original con encabezados que explican el fallo.
 
 ## 2. Métricas (propuesta)
 
-**No están implementadas.** Implementarlas con Actuator y Micrometer es opcional según §18, y se
+**No están implementadas.** Implementarlas con Actuator y Micrometer es opcional según la sección 18, y se
 priorizó el alcance obligatorio. Esta es la propuesta concreta.
 
 Casi todas se miden en **un solo lugar**: el punto de `OrderCreatedListener` donde ya se decide qué

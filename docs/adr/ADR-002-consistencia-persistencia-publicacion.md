@@ -39,7 +39,7 @@ cualquier momento.
 
 **E. Outbox dentro del documento del pedido**, con este funcionamiento:
 
-1. **Guardar juntos.** La escritura condicional (propuesta, §6.2) guarda en el mismo documento el
+1. **Guardar juntos.** La escritura condicional (propuesta, sección 6.2) guarda en el mismo documento el
    resultado y el evento pendiente: `outbox = { eventId, payload, status: PENDING, attempts, createdAt }`.
 2. **Publicar enseguida.** Después de guardar, se publica en `orders.processed.v1` con clave
    `orderId`, esperando la confirmación de Kafka (`acks=all`, productor idempotente).

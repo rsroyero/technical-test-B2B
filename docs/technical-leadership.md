@@ -162,4 +162,4 @@ para revisarlo está escrita en ADR-002.
 - [ ] Deuda técnica y riesgos residuales escritos y aceptados por el equipo.
 
 **Estado actual de esta entrega:** no se cumplen los puntos de métricas, CI, reprocesamiento de la DLT y
-rollback. Están registrados en `docs/implementation-notes.md` §4.
+rollback. Están registrados en `docs/implementation-notes.md`, sección 4.

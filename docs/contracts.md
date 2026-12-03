@@ -64,7 +64,7 @@ del pedido (página 5).
 
 Un pedido en **fallo técnico** (`TECHNICAL_FAILURE`) se guarda y se envía a *Pedidos con fallo*, para
 reprocesarlo cuando el servicio se recupere. La cantidad de intentos y los tiempos de espera están en
-la propuesta de arquitectura (§5.3).
+la propuesta de arquitectura (sección 5.3).
 
 ### Formato del error
 
@@ -125,9 +125,9 @@ se configura en GitHub con `CODEOWNERS`.
 
 **Estado actual:** el repositorio todavía no tiene CI ni `CODEOWNERS`. Las mismas pruebas se ejecutan
 en local con un solo comando (`verify-all`, ver el README). El plan de CI está en
-[technical-leadership.md §5](technical-leadership.md#5-controles-mínimos-de-ci).
+[technical-leadership.md, sección 5](technical-leadership.md#5-controles-mínimos-de-ci).
 
-**No incluido (opcional según §18 del enunciado):** pruebas automáticas que comparen el contrato
+**No incluido (opcional según la sección 18 del enunciado):** pruebas automáticas que comparen el contrato
 nuevo con el anterior para detectar cambios incompatibles. Queda como siguiente paso.
 
 ---

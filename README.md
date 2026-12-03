@@ -174,7 +174,7 @@ La lista completa, con el riesgo que deja cada punto, está en
 
 **Para qué se usó:**
 - Redactar y ordenar la documentación a partir de las decisiones tomadas en cada paso.
-- Escribir código y pruebas, paso a paso según el plan de la propuesta (§12). Cada paso se revisaba
+- Escribir código y pruebas, paso a paso según el plan de la propuesta (sección 12). Cada paso se revisaba
   antes de pasar al siguiente.
 - Revisar el código y reducir comentarios y nombres poco claros.
 - Crear tres *skills* de Claude en [`.claude/skills/`](.claude/skills), con instrucciones reutilizables:
@@ -194,7 +194,7 @@ La lista completa, con el riesgo que deja cada punto, está en
 
 **Sugerencia descartada:** un plan de cierre con más alcance. Proponía métricas reales con Micrometer, CI con
 `CODEOWNERS` y pruebas de integración de todos los escenarios. Se descartó porque esas
-funcionalidades son opcionales (§18) y el enunciado valora *"elegir una solución simple cuando es
+funcionalidades son opcionales (sección 18) y el enunciado valora *"elegir una solución simple cuando es
 suficiente"*. Las métricas quedan como propuesta concreta, y las pruebas con contenedores se
 limitan a los casos que las pruebas unitarias no pueden demostrar, como la concurrencia contra
 MongoDB real.

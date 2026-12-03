@@ -126,7 +126,10 @@ com.b2b.orders
 3. `CatalogLoader` consulta el cliente y los productos **en paralelo**, con virtual threads (ADR-001).
 4. El dominio decide. Si una consulta falló técnicamente, el pedido queda en `TECHNICAL_FAILURE`.
 5. `MongoOrderRepository.saveIfNewer` guarda el resultado y el evento pendiente en **una sola
-   escritura condicional** (propuesta §6.2). **Esta es la garantía** contra duplicados y desorden.
+   escritura condicional** (propuesta, sección 6.2). **Esta es la garantía** contra duplicados y desorden. Si
+   no se aplica, el caso de uso vuelve a leer el pedido y lo clasifica. Si lo guardado resulta más viejo
+   (dos revisiones crearon el pedido a la vez), reintenta la escritura
+   ([notas, sección 1.9](../docs/implementation-notes.md#19-dos-revisiones-que-crean-el-mismo-pedido-a-la-vez)).
 6. `OutboxDelivery` publica el evento y lo marca como publicado. Si Kafka falla, el evento queda
    pendiente y `OutboxRelay` lo reintenta cada pocos segundos (ADR-002).
 7. Si el resultado debe ir a la DLT, el receptor lanza `DeadLetterException`. El manejador de errores
@@ -140,7 +143,9 @@ com.b2b.orders
 | clients-api o products-api responden `429` o `5xx`, o no responden a tiempo | 3 intentos, con esperas crecientes y aleatorias. `Retry-After` se respeta hasta 2 s | `TECHNICAL_FAILURE` y DLT `EXTERNAL_TRANSIENT` |
 | Responden `400` u otro `4xx`, un `404` sin el código de negocio o una respuesta que no cumple su contrato | Ninguno | `TECHNICAL_FAILURE` y DLT `EXTERNAL_PERMANENT` |
 | `404` con `CLIENT_NOT_FOUND` o `PRODUCT_NOT_FOUND` | Ninguno | `REJECTED` (S5) |
+| Misma revisión del pedido con otro `eventId` | Ninguno | Se conserva la primera; DLT `VERSION_CONFLICT` |
 | MongoDB no responde | 5 intentos con esperas crecientes, **sin avanzar** al siguiente mensaje de la partición | DLT `PERSISTENCE` |
+| Cualquier otro error no previsto | Igual que MongoDB: 5 intentos sin avanzar | DLT `UNEXPECTED` |
 | Kafka no confirma el evento de salida | Lo reintenta el reenvío periódico del outbox | El pedido ya está guardado; el evento queda pendiente |
 
 ### Configuración

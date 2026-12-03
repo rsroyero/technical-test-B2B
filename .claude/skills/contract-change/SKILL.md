@@ -10,7 +10,7 @@ aparece en producción, no en las pruebas del que lo cambió. Esta skill asegura
 el cambio se clasifique **antes** de tocar código. Segundo, que el contrato, sus ejemplos, las pruebas
 de ambos lados y la documentación queden coherentes entre sí.
 
-Las reglas de fondo están en `docs/contracts.md`: §4 para la compatibilidad y §5 para la coordinación.
+Las reglas de fondo están en `docs/contracts.md`: la sección 4 para la compatibilidad y la sección 5 para la coordinación.
 Esta skill las aplica a este repositorio.
 
 ## 1. Identificar el contrato y su dueño
@@ -36,7 +36,7 @@ Esta skill las aplica a este repositorio.
 Un cambio **incompatible** se publica como versión nueva, y ambas versiones conviven hasta retirar la
 anterior de forma coordinada. En eventos es un tópico nuevo (`orders.created.v2`); en APIs, una ruta
 nueva (`/v2/...`). Antes de implementar algo incompatible, **explica la clasificación al usuario y
-espera su confirmación**: es una decisión que involucra a otros equipos (§5), no un detalle de
+espera su confirmación**: es una decisión que involucra a otros equipos (sección 5), no un detalle de
 implementación.
 
 Si la clasificación es dudosa, trátalo como incompatible y explica por qué.
@@ -55,7 +55,7 @@ El orden importa: el contrato es la fuente de verdad, y el código se adapta a �
 4. **El consumidor:** el mapeo y sus pruebas, incluido lo que pasa ante un valor desconocido.
 5. **La documentación:**
    - `docs/contracts.md`, si cambia una decisión (tabla D1, D2, …) o la lista de contratos;
-   - `docs/implementation-notes.md`: una fila en §2 (siguiente número D) o una sección en §1 si se
+   - `docs/implementation-notes.md`: una fila en la sección 2 (siguiente número D) o una sección nueva dentro de la sección 1 si se
      aparta de la propuesta;
    - el README de la carpeta de contratos, si cambia lo que debe saber el consumidor.
 
